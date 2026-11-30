@@ -1,0 +1,86 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax
+        run: |
+          node --check index.js
+          node --check login.mjs
+          node --check stream-text.mjs
+      - name: Static gates
+        run: |
+          node scripts/check-syntax.mjs
+          node scripts/lint.mjs
+          node scripts/version-check.mjs
+      - name: Unit tests (default concurrency)
+        # 全部用例；spawn 门用例在 GitHub runner 上不受限、全量运行。
+        # 本机 DSH Windows 沙箱可能因管道 stdio EPERM 跳过相关用例。
+        run: node scripts/test-suite.mjs
+      - name: Unit tests (serial / order-sensitive)
+        # 串行对照：暴露全局状态或执行顺序敏感的用例。
+        run: node scripts/test-suite.mjs --test-concurrency=1
+      - name: Hard gate (TAP totals)
+        shell: bash
+        run: |
+          set -o pipefail
+          node scripts/test-suite.mjs --test-reporter=tap | node scripts/check-tap.mjs
+      - name: Packaged form
+        run: ./scripts/verify-package.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax
+        run: |
+          node --check index.js
+          node --check login.mjs
+          node --check stream-text.mjs
+      - name: Static gates
+        run: |
+          node scripts/check-syntax.mjs
+          node scripts/lint.mjs
+          node scripts/version-check.mjs
+      - name: Unit tests (default concurrency)
+        # 全部用例；spawn 门用例在 GitHub runner 上不受限、全量运行。
+        # POSIX-only（执行位）用例按平台跳过。
+        run: node scripts/test-suite.mjs
+      - name: Unit tests (serial / order-sensitive)
+        # 串行对照：暴露全局状态或执行顺序敏感的用例。
+        run: node scripts/test-suite.mjs --test-concurrency=1
+      - name: Hard gate (TAP totals)
+        shell: bash
+        run: |
+          set -o pipefail
+          node scripts/test-suite.mjs --test-reporter=tap | node scripts/check-tap.mjs
+      - name: Packaged form (Windows)
+        # bash 版 verify-package.sh 在 Windows 不可用，改用等价 node 脚本。
+        run: node scripts/verify-package-win.mjs
+      - name: PowerShell syntax (real-host bundle check)
+        # verify-bundle-win.ps1 是安装形态的真机层：需要本机 dsh 与
+        # ~/.dsh/profiles/headless，bare runner 上无法真跑（-Offline 也要这两样）。
+        # 这里只做语法解析，防脚本随 dsh/PS 侧变化腐化；真机执行见 VERIFY.md 第 3 层。
+        shell: pwsh
+        run: |
+          $errors = $null
+          $tokens = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path scripts/verify-bundle-win.ps1).Path, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Host "PARSE-ERR: $($_.Message)" }
+            exit 1
+          }
+          Write-Host "PARSE-OK ($($tokens.Count) tokens)"

@@ -1,0 +1,45 @@
+{
+  "name": "dsh-catpaw",
+  "version": "1.18.0",
+  "private": true,
+  "description": "CatPaw（妙手）model bridge for DeepSeek Harness: exposes the CatPaw agent's models as a selectable LLM provider.",
+  "type": "module",
+  "scripts": {
+    "check": "node scripts/check-syntax.mjs",
+    "lint": "node scripts/lint.mjs",
+    "test": "node scripts/test-suite.mjs",
+    "test:serial": "node scripts/test-suite.mjs --test-concurrency=1",
+    "test:gate": "node scripts/test-suite.mjs --test-reporter=tap | node scripts/check-tap.mjs",
+    "verify": "node scripts/verify-package-win.mjs",
+    "verify:posix": "./scripts/verify-package.sh",
+    "clean": "node scripts/clean.mjs",
+    "version:check": "node scripts/version-check.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./assets/icon-512.png"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "index.js",
+    "lib/",
+    "locale/*.json",
+    "login.mjs",
+    "stream-text.mjs",
+    "assets/icon-512.png"
+  ],
+  "optionalDependencies": {
+    "@dsh-catpaw/cli-win32-x64": "1.18.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

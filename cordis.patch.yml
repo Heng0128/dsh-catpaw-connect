@@ -1,0 +1,33 @@
+# The row this bundle inserts into the harness tree.
+#
+# The model catalogue intentionally lives in lib/models.mjs (`DEFAULT_MODELS`) rather
+# than here: listing it twice meant an edit to one copy silently did nothing for
+# everyone who already had the other. To narrow or extend the picker, add a
+# `models:` list here and it wins over the built-in one — see README.
+- insert:
+    - id: dsh-catpaw
+      name: 'dsh-catpaw'
+      config:
+        permissionMode: dontAsk
+        # 默认「全排除」：启动时按内置种子表排除已知原生工具，服务起来后
+        # 再用 agent.getAvailableTools 发现本构建实际提供哪些，把种子表没
+        # 见过的（新构建加的工具）用 server.configure 补排掉。改成列表 =
+        # 只排你列的名字（不再自动补排）；改成 false = 原生工具全开。
+        excludeNativeTools: true
+        # 会话连续性（1.8.0）：同一个 DSH 会话的后续轮次只发「新增消息」，
+        # 沿用 CLI 自己的磁盘会话（妙手 App 多轮对话的同款机制）——长会话
+        # 不再每轮重传整段历史，后端提示词缓存与 CLI 自己的上下文压缩才
+        # 有得用。历史在 DSH 侧被编辑 / 换模型 / 换目录 / 换账号时自动
+        # 回退成全量渲染（安全网），不会让模型看到与 DSH 不一致的历史。
+        # 关掉：conversationContinuity: false（每轮全量渲染，1.7.x 行为）。
+        conversationContinuity: true
+        systemPrompt: transcript
+        maxPromptChars: 120000
+        toolResultChars: 4000
+        # 模型选择器的显隐（语义同 dsh-connect-miaoshou / dsh-agnes-connect）：
+        # 默认只展示不耗积分的模型（rate 为 0，即「限时免费」），需要积分的
+        # 模型被挡住；改成 false 恢复完整列表。也可以直接对 agent 说
+        # 「打开/关闭积分模型」，它会调 catpaw_config 把开关写回本行。
+        # 细选可用 enabledModelIds: ["107", "89"]（空 = 全部）。
+        # 注：107 是 LongCat-2.5 的正式 modelTypeId，旧 10002544 是 legacy alias 仍可解析。
+        hidePaidModels: true

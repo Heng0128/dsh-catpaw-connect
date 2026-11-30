@@ -1,0 +1,52 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# dependencies
+node_modules/
+pnpm-lock.yaml
+
+# logs and temp
+*.log
+*.tgz
+*.tmp
+*.zstd
+.tmp-probe/
+.tmp-sessions/
+.tmp-asar-probe/
+# batch audit / probe scratch (dev-only; keep bench scripts in scripts/)
+.tmp-audit/
+# one-shot probe scratch (each run costs a real model call)
+bench-scratch/
+# bench-model-latency.mjs JSON reports
+scripts/bench-results/
+# batch run logs, TAP captures, npm-cache reroute
+.out/
+# stale zero-byte TAP captures from earlier batches
+.t-*.txt
+.asar-dsh-files.txt
+.asar-dsh-src.txt
+# DSH 宿主源码副本（约 114 MiB，仅本地挖掘用，不进包）
+.asar-src/
+baseline-fail-*.txt
+.probe-prompt.txt
+
+# credentials — never commit a token
+auth.json
+**/auth.json
+.config/
+
+# packaged CLI binary — third-party proprietary build (~105 MB), UNLICENSED.
+# It ships through the platform sub-package's own release channel, never through
+# this repository's history: one commit would pin every future clone to a 105 MB
+# download that cannot be shrunk afterwards.
+packages/cli-win32-x64/bin/
+
+# host-guard-hard/ is tracked: scripts/test-suite.mjs includes its 48 cases in the
+# explicit CI suite manifest. Its .verify/ scratch is ignored via host-guard-hard/.gitignore.
+
+# ---- 本次新增：临时目录 / 备份文件 / 顶层输出快照（禁止入库）----
+temp/
+*.bak-*
+.out-*.txt
