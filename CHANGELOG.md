@@ -11,7 +11,107 @@ AIGC:
 
 # 更新日志
 
-## Unreleased
+## 1.19.0
+
+设置面板、本地快速通道与漂移接管三条线一次收口：本地确定性快速通道（默认开，高频只读操作跳过模型回合）、按宿主官方约定重做的插件页暂存配置与设置页只读状态面板、Config schema 投影、工具漂移即截断接管、单轮响应体量上限与设置读取缓存（2026-12-02）。全量 829 项 0 失败。
+
+### 本地确定性快速通道：高频只读操作跳过模型回合（默认开，`localFastPath`）
+
+- **背景**：每回合串行开销的大头是后端模型回合（实测 TTFT 2.7–5.2s + 解码 3.8–4.3s），prompt 渲染/扫描只有 0.2–2ms。「列出 src 有哪些文件」「查找 **/*.ts」「读取 package.json」这类高频确定性操作完全不必占用后端。
+- **做法**：新增纯函数模块 `lib/local-fast-path.mjs`；`adapter.stream()` 在取得路由字段后保守解析最后一条用户文本，命中即直接合成 `block-start/tool-call-delta/block-end/finish(tool-calls)` 四条 chunk，CLI 一次都不调用，工具结果毫秒级出现。命中时整段跳过 prompt 渲染与看门狗建表，并复用 `cleanup()` 停表摘监听。
+- **安全边界**：仅辅助请求之外的主线程、纯文本消息；只接受本轮真实提供且 schema 兼容的只读工具（参数键按目标工具 schema 动态推导，read 族取 `file_path`）；名字词根与 schema 形状双重检查——可识别的写/删/Shell/网络类工具一律拒绝，schema 不可见（`$ref`/组合式）且非原生只读白名单的自定义工具也回退模型路径。去重查表键与 `prompt.callSignatureCounts` 的生产格式逐字一致（含 `clipText(…,60)`），长绝对路径不会漏判。连续性按漂移截断处理（只 forget 映射，不推进 baseline）。
+- **开关**：`localFastPath`（布尔，默认 `true`，设置页可改，doctor「配置」行可见）；`CATPAW_DISABLE_LOCAL_FAST_PATH=1` 强制关闭，便于排查误触发。
+- **验证**：`local-fast-path.test.mjs` 13+ 条（纯函数 + stream 级契约）；全量套件与 `check-syntax`/`lint` 通过。
+
+### 设置面板续：留空语义、风险提示与白名单工具条
+
+- **留空 = 恢复默认**：数字字段清空不再报「必填」错误，而是提交 `unset`（仅当用户层真有该键；嵌套 `thinking.budgetTokens` 同规则）——与官方页面「leave blank for the default」一致。
+- **权限模式风险提示**：选中 `bypassPermissions` / `unsafeBypassPermissions` 时，字段下方出现琥珀色警示（非错误、不阻止保存），避免误选后不知情。
+- **白名单工具条**：模型组新增「全选 / 不限制」快捷按钮与「已选 x/y」计数；组头显示「展示 x/y」（综合隐藏付费与白名单草稿实时计算）；搜索框并入工具条。
+- **保存栏说明**：底部增加常驻文案「修改暂存在本页，点保存才写入」，暂存语义一目了然。
+- 字典清理：`invalidRangeRequired` 移除（留空不再报错），新增 `permWarn` / `saveBarHint` / `shownOf` / `whitelistAll` / `whitelistNone` / `pickedOf`（zh/en）。测试补到 16 条（清空=unset、风险警示、工具条归一与计数）。
+
+### 设置面板重做：按宿主官方约定拆成「插件页配置 + 设置页只读状态」
+
+- **背景**：原方案（设置页自绘 UI + 自造 `/api/*` 读写桥）与宿主约定相悖——`dsh-client-ui-plugin-manager` 明确「自带配置的插件把配置渲染在插件页而不是设置里」，设置页只保留只读清单；且即改即写缺少暂存/覆盖/校验语义。本轮按官方形态重做。
+- **插件页行级配置**：`client.js` 经 `ctx.configForms.whileServed(["dsh-catpaw"])` 注册 `plugins.row.config`（键 `dsh-catpaw#dsh-catpaw`），行上出现「配置」入口。页面为**暂存表单**：模型组（隐藏付费开关、逐模型白名单 + 搜索，空/全选都归一为「不限制」）与会话与思考组（连续性/预热/调试/系统提示/权限模式/思考预算/三档字符上限）；被用户覆盖的字段带**已覆盖**chip + **恢复默认**（提交 `unset`），非法输入在**字段下**报错并阻止保存，底部**保存/放弃修改**栏唯一写入口。写入走 `configForms.get("dsh-catpaw").mutate(ops, revision)`：schema 校验、revision 冲突保护、共享镜像自动刷新。`inject` 补齐 `slots/locale/configForms`（dsh.client.inject 增加 ui-renderer / ui-plugin-manager / ui-settings）。
+- **设置页只读状态面板**：`settings.section` 改为「CatPaw（妙手）· 状态」——指标卡（CLI/账号/本地服务/目录）+ 诊断行（最近调用/原生工具/弃用键）+ 刷新，顶部指引去插件页配置。Host 侧 `/api/dsh-catpaw` 桥收窄为**只读** `/status`（`lib/panel-api.mjs` 移除自造 POST /config 写路径，写路径单一化到 configForms）；`applyPanelPatch` 保留给 `catpaw_config` 工具。locale 字典 `settings.catpaw`（zh/en）与多语言占位符。
+- **验证**：`client.test.mjs` 重写（vm + 自写递归迷你 React 渲染器，mock locale/configForms/fetch）共 7 条——注册契约、首屏覆盖 chip、暂存→保存 ops+revision、字段级校验拦截、恢复默认 unset、白名单 set/unset 语义、状态面板失败重试；`panel-api.test.mjs` 6 条。全套 0 失败；语法/lint 通过；`verify-package-win` 通过。
+
+### 设置面板：新增「CatPaw（妙手）」页面（自定义 UI + Host 数据桥）
+
+- **背景**：此前设置页只有 Config schema 投影出的自动表单——能改配置，但看不到运行时状态（CLI / 登录态 / 本地服务 / 原生工具表面 / 模型目录来源），也没法逐模型管理。参照姊妹项目 `dsh-orcaterm-connect` 的面板形态（`window.__ModuleLoader__` + `ctx.slots.inject("settings.section")` + host 侧 `/api/*` 前缀路由）落地。
+- **浏览器侧**（`client.js`，`package.json` 新增 `exports: ./client` 与 `dsh.client`：platform web / immediately / inject `@deepseek-ai/dsh-client-ui-settings`）：注册 `settings.section`（id `dsh-catpaw`，order 40，label「CatPaw（妙手）」），三个分区——**状态**（版本 / CLI 二进制格式与平台匹配 / 登录态（不含 token）/ 本地服务 / 原生工具表面 / 模型目录来源 / 弃用键）、**模型**（隐藏付费开关 + 逐模型白名单，全不选被拒绝以保留至少一个）、**配置**（连续性 / 预热 / 调试 / 系统提示 / 权限模式 / 思考预算 / 三档字符上限；数字输入本地草稿、blur/Enter 提交、非法值不落盘并提示）。样式走宿主 `--dsw-alias-*` token，暗/浅主题都有兜底。
+- **Host 侧**（`lib/panel-api.mjs`）：`/api/dsh-catpaw/status`（一次集齐三区数据）与 `POST /config`（白名单严格校验 + 经 `editEntryConfig` 复用 `catpaw_config` 工具的 `configEditor` seam 写回插件行）。挂在 `ctx.inject(["webServer","connection"])` 上，宿主没提供时静默降级；`connection.requestRejection` 可用时先过门禁。快照只上报登录态的存在性 / 账号名 / 更新时间，不含 token。
+- **验证**：新增 `panel-api.test.mjs`（9 条：快照脱敏 / 校验 / 合并 / 路由 / 门禁）与 `client.test.mjs`（6 条：注册契约 / 首屏 / 开关保存后刷新 / 数字校验 / 模型白名单 / 失败重试）；全套 806 项 0 失败；`verify-package-win` 通过（client.js 与 lib/panel-api.mjs 进包，tarball 446 KB）。
+- **续（同日）**：面板打磨——状态区加「刷新」按钮与**最近一次调用**行（`/status` 新增 `lastCall`：时间 / 模型 / 时长 / 结果徽标，失败带 detail）；CLI 长路径单行省略 + 悬浮全文；toast 按 ok/error 上语义色左边条；模型行 hover 底色、不展示的模型名降淡、空目录有兜底文案；`prefers-reduced-motion` 关掉开关动画；数字输入未改动就 blur 时静默回落（不再弹「配置未保存」）。测试补到 17 条（新增刷新按钮、静默 blur 两条）。
+
+### 响应体量上限：失控生成不再灌爆连接（2026-12-03）
+- **实测（`session-64c38e22`，60 步 / 85 次工具调用）**：某一步的 LLM 调用连续 2 分多钟以每 5 秒约 5MB 的速度接收数据（17MB→141MB 仍在涨），最终连接被拖垮，回合以 `STREAM_CLOSED` 终止；全机日志抽样 1616 个请求中 **21 个 ≥50MB、39 个 ≥20MB**。五层看门狗全部只测「静默」，对这种洪水完全无效。
+- **修法**：新增 `timeout.maxResponseBytes`（默认 32MB，`0`=关）。桥在读流时累计字节，超限即中止该轮：向宿主报「数据量超过上限…已中止；这是防失控生成，不是网络故障」（`STREAM_CLOSED`，不重试），并丢弃该 CLI 会话（`dropMapping`），避免半成品历史被下一轮续接。设置页同步可改（volatile）。
+- **验证**：新增适配器用例（超限 → 明确错误 + 下轮不带 conversationId）、配置默认值/关闭用例；全套 790 项 0 失败。
+
+### 设置页面板：声明 Config schema，设置页自动出表单（2026-12-03）
+- **背景**：原先插件的可调项只能改配置文件（或 `cordis.patch.yml`），而 DSH 的设置页会把插件 Config 里 `.volatile()` 字段投影成表单，命名空间 = Loader 条目 id（本插件 `dsh-catpaw`）。我们此前没有 Config schema，所以设置页里根本没有本插件的面板。
+- **做法**：新增 `lib/settings-schema.mjs`（schemastery `z.object`），在 `index.js` 以具名导出 `Config`（并挂 `apply.Config`）暴露；`@deepseek-ai/schemastery` 作为 peerDependency 由宿主模块上下文解析（与姊妹项目一致）。裸跑解析不到时优雅降级为 `undefined`——不显示面板、插件其余功能不变。
+- **可热改字段 26 个**：模型目录（hidePaidModels/enabledModelIds/excludeNativeTools/exposedNativeTools）、会话与续接（conversationContinuity/warmup）、思考（thinking.enabled/budgetTokens）、重试（retry.*）、五层静默看门狗（timeout.*）、提示词预算（maxPromptChars/toolResultChars/messageChars）、请求语义（systemPrompt/permissionMode）、可见性与诊断（visibility.progressIntervalMs/debug）、工具名别名（toolNameAliases）。连接面（cliPath/authPath/baseURL/gateway）保持仅配置文件；弃用键全部声明以免写回时丢失。
+- **运行期零改动**：`readValue()` 已会解包 Volatile 引用（`.get()`），配置读取路径不用动。
+- **验证**：从 app.asar 提取真 schemastery 构建并校验——24 个顶层字段齐全、默认值正确（continuity=true/hardCapMs=21600000/…）、覆盖生效（budgetTokens=2048 等）、26 个 volatile 叶子可被设置页投影；新增 `settings-schema.test.mjs`（本地降级 + 入口导出契约）。全套 788 项 0 失败。
+- **探针**：`scripts/probe-host-packages.py` + `scripts/probe-settings-schema.mjs`（人工复核 schema 用）。
+
+### 空响应重试改为「干净上下文」：删除映射而不是就地续接（2026-12-03）
+- **实测**：`EMPTY_RESPONSE` 曾在同一步连试三次全部得到同样的"只有推理"输出（`session-737b0b9a` turn5 step1：16:13:33 / :45 / :53 三次 attempt 均失败）。原因是宿主重试会**沿用同一个 CLI 会话**，而该会话的历史里存着那次"思考完就停、无正文无结果"的残缺记录，模型顺着它继续想、再停——自强化。用户可见的表现是反复出现的「重试延迟：9xx 毫秒」。
+- **修法**：空响应分支新增 `dropMapping`——`finishError` 据此调用 `markDirty("drop")`，**删除**映射而不是写"脏部分"标记（后者会让下一轮计划成 `continue`，正是续接回旧会话的原因）。宿主重试因此落在全新会话；失败负载不再携带内部标记。
+- **测试**：新增用例断言空响应后第二轮 `agent.start` 不带 `conversationId`。另顺手修掉一处并行负载下的计时脆弱用例（`recovery.test.mjs` 看门狗窗口 1500ms→6000ms，原用例在全套运行中约 1/4 概率因 CPU 争用误报）。全套 786 项 0 失败。
+
+### 协议残片不再回灌：识别 → 隔离会话 → 渲染兜底（2026-12-02）
+- **用户报告的循环**：偶发的一次标记残片流入正文后，会在后续每轮上下文注入时被当作"正确示范"读回，模型于是模仿这个错误写法 → 调用失败 → 重试 → 再模仿；偶发问题因此变成常发。
+- **实测依据**：残片一旦进入 CLI 自己存下的历史，就会由后端每轮回灌——门控只影响我们这一侧的展示，拦不住后端回放。
+- **三层处置**：① 发射侧按块统计**配不上对**的残片（`<<<catpaw_tool_call>>`、孤儿闭标记、裸 `catpaw_tool_call>>>`）；完整配对块是正常调用形态、不算污染。② 发现即**隔离该 CLI 会话**（丢弃映射），下一轮新开会话，后端的历史副本随之消亡——这是断掉自强化循环的关键；doctor 记「协议残片 ×N（会话已隔离）」并向下一轮注入纠正提醒。③ 渲染侧兜底：助手正文/推理里的残片在拼 prompt 时清除（`scrubProtocolResidue`），工具结果原样保留（文件内容可能合法包含该字符串）。
+- **测试**：新增 3 条（残片 → 隔离且下轮不带 conversationId、助手正文被清而工具结果保留、配对块不计入污染）。全套 785 项 0 失败。
+
+### 修复：兜底截断绕过空响应判定，任务"无声中断"（2026-12-02）
+- **实测（`session-b524cf69`，24 步）**：最后一步模型只回推理、零正文零调用；同时标记文本被当成工具名 `catpaw_tool_call>>>` 触发 CLI 校验失败。桥因此走「校验错误兜底截断」，而空响应判定里原有的 `!driftCutover` 门槛把这一轮放成了正常结束——宿主按 `completed` 收工，用户看到的就是**没有任何提示、没有正文的中断**（CLI 日志同刻：`textLength=0 toolCallsCount=0` → `hasToolCalls=true` → `status=canceled / exitReason=aborted_stream`）。
+- **修法**：去掉该门槛——只要**零正文块 + 零工具调用**，无论是否截断过都归类为 `EMPTY_RESPONSE`（可重试，宿主 `dsh-llm-retry` 会重跑该步）。截断路径要么已交出完整调用（blocks>0）、要么已发出丢卡说明（text>0），都不受影响；显式 `replaySafe` 保证不被降级成 `STREAM_CLOSED`。
+- **测试**：新增用例复刻现场形状（推理帧 + `tool_validation_error(toolName=catpaw_tool_call>>>)` + `agent_end`）→ 必须报 `EMPTY_RESPONSE`。全套 783 项 0 失败。
+- **运维提醒**：插件代码由 DSH 宿主进程加载并缓存；改完需要**重启 DSH（或重新载入插件）**才会生效。
+
+### 文档与实现对齐：请求控制策略、超时体系、缺失的设置项（2026-12-02）
+- **请求控制**：四处文档（README/README.en/CLAUDE/PROTOCOL）仍写「显式 `maxTokens`/`temperature`/`stop` 永久拒绝，报 `UNSUPPORTED_REQUEST_CONTROLS`，不发起 agent.start」，而实现早已改为**忽略并照常进行**（`lib/adapter.mjs:436-445`，有回归用例钉死）。已全部改写，并注明早前的拒绝会让任何设置过 `maxTokens` 的宿主档案拿不到输出。
+- **超时体系**：README 的 `timeoutMs=600000 / idleTimeoutMs=300000 / 「5 分钟无内容帧」`三项与实际不符。按代码事实（`lib/config.mjs:471-492` + `defaults.test.mjs`）改写为五层静默看门狗：`firstByteMs` 300000 / `thinkingFirstByteMs` 900000 / `byteIdleMs` 600000 / `semanticIdleMs` 1800000（僵尸流）/ `hardCapMs` 21600000，总时长墙已删除；两个旧键标注为弃用别名（`timeoutMs`→`hardCapMs`，`idleTimeoutMs`→`byteIdleMs`），排查表同步。
+- **补文档缺口**：`retry.maxHostAttempts/maxBackendRetries/backoff.*`、`thinking.budgetTokens`（默认 8192 且仅显式设置才生效）、`visibility.progressIntervalMs`、`toolNameAliases` 此前在主文档 0 命中，已在 README/README.en 设置表中列出；校验规则（哪些键允许 `0`）一并说明。
+
+### 预热探测分级退避：750 → 44 次/7 小时（2026-12-02）
+- **实测**：空闲机器上 CLI 日志里 `conversationId=fake-conversation` 的探测 **750 次 / 7 小时**（≈每 34–45s 一次），每次都是一次真实模型请求 + 对注册记录的触碰；策略模拟对比为 **560 → 44 次 / 7h（-92%）**。
+- **做法**：空闲窗口从固定 45s 改为阶梯 `[45s, 120s, 300s, 600s]` 封顶；每次真实回合（`touch()`）把层级清零，活跃期仍按 45s 快速续热。新增 `server-warmup.test.mjs` 用例钉住阶梯推进、封顶与复位。
+- **关于"注册位"**：只要仍用「真实回合」预热就会占用一个 CLI 注册表位，而 CLI 没有删除/释放记录的 RPC（二进制确认），所以**无法彻底消除该占用**；能消除的是它引发的高频后台负载与记录重建 churn——退避后这部分下降一个数量级。
+
+### 近失配开标记配对：消除"半括号"流入正文（2026-12-01）
+- **现象（用户报告 + 实测确认）**：正文里经常出现「半括号」，里面裹着工具调用内容——既像调用残片，也像思考外泄。实测 `session-737b0b9a` 的 T2s52 等步骤：助手正文块依次是 `<<<catpaw_tool_call>>`（21 字符，少一个 `>`）、工具卡、`<<<end_catpaw_tool_call>>>`。
+- **根因**：模型自己把开标记最后一个 `>` 写丢。近 6 小时 145 个含标记的助手正文块中 11 个半截开标记、3 个孤儿闭标记，且这些样本**没有伴随结构化 `tool_use`**——门控配不上对就双重失败：残片当正文印出，调用也一起丢。
+- **修法**：`MarkerGate` 登记近失配 open（同一 close），同偏移取更长 open（完整形式优先）；近失配先到达而随后又来了 `>` 时并回标记；近失配等不到 close 且 body 超 `RAW_CALL_CAP` 时整段退回正文（有界，不无限悬置）。
+- **验证**：新增 3 条门控用例（半截配对、完整优先、超 cap 退回）+ 1 条适配器用例（模型原文照抄现场字符串 → 调用被执行、正文无 `<<<`/`>>>` 残片）；`stream-text.test.mjs` 84 项、全套 781 项 0 失败。
+
+### 残缺回合不再静默结束：推理-only / 未收尾 → EMPTY_RESPONSE（2026-12-01）
+- **实测（会话 `session-737b0b9a`，110 步）**：4 个步骤的助手消息只有推理、没有正文也没有工具调用，宿主据此判定"无工具调用"→ 回合按 `completed` 正常结束，任务看起来就是"执行到一半突然断了"。CLI 日志给出根因：后端有时提前结束生成，`llm-caller` 打印 `Last response is not finished`（对应 `model_chunk.finished:false`，也可能整字段缺失），`turn-executor` 随后以 `hasToolCalls=false` 收工；同一批日志里还有 `[AgentRegistry] maxAgents=100 excess=2 evicting LRU` 的会话驱逐与 `toolName=catpaw_tool_call>>>` 的模型噪声。
+- **修复**：桥把"零正文块 + 零工具调用"的回合一律归类为 `EMPTY_RESPONSE`——不论有没有推理、有没有 `finished:false`。该码在插件声明的宿主重试白名单内（`RETRYABLE_CODES`，最多 2 次退避重试），因此宿主的 `dsh-llm-retry` 会重跑该步，而不是让用户以为任务完成。
+- **可重放声明**：这类回合唯一的"部分输出"是推理，`gateRetryableCode` 原本会因 `partialChars>0` 把它降级成不可重试的 `STREAM_CLOSED`；现在由桥显式声明 `replaySafe`（仅在这种可证明"没有任何用户可见产物"的情况下），保持 `EMPTY_RESPONSE` 可被宿主重试。
+- **可观测**：doctor 行新增「后端未收尾」标记；`PROTOCOL.md` 同步记录该协议面与处置。
+- **测试**：改写原"reasoning-only 不算空响应"的用例（该断言已被实测推翻），新增"未收尾响应被重试"用例；全套 777 项 0 失败。
+
+### 设置读取加缓存（2026-12-01）
+- **实测**：`readSettings` 每轮被调 3 次（adapter + server ×2），每次都重新做一次 CLI 路径探测（`existsSync` / `require.resolve` 遍历打包与应用内候选）。基准：每次新 config 对象 **158.9 µs/次**；同一 config 对象复用后 **1.2 µs/次**（约 130×），每轮省下约 0.47 ms（此前另一次测量为 559 µs/次、约 1.7 ms/轮，占当轮桥内 CPU 的近一半）。
+- **做法**：按 config **对象身份**记忆（宿主每次挂载插件传一个对象，配置变更会以新对象重新挂载）；`resolveCliPath` 另按「显式值 + `CATPAW_CLI`」记忆。新增 `clearSettingsCache()` 作为显式失效口。测试：`settings-cache.test.mjs`（命中/重算/失效语义）。
+
+### 工具通道根治：漂移即接管（2026-12-01）
+- **根因**：catpaw-cli 自带 agent 循环，会把它从模型输出里解析出的结构化 `tool_calls` 拿去自己的工具注册表查找；桥按设计清空了该注册表（原生工具全排除），于是每个结构化调用都必然失败——CLI 立刻 yield `tool_validation_error`，并把 `Tool "…" not found. Available tools: .` 写进它的会话消息，下一 turn 直接喂回模型。模型据此认定「工具坏了」，不断换招重试直到轮次预算耗尽：真实会话里 39 条伪造失败对 15 条真实结果，单步 5–9 分钟。
+- **判定依据（实测）**：结构化调用帧比 CLI 校验帧早约 1.1 秒；`model_end` 仍比校验早 340–600ms。二进制中不存在任何关闭工具循环的开关，也没有消息级读写接口（清理已写入的记录不可行），因此选择截断而非清洗。
+- **新机制「漂移即接管」**：流式阶段只记录候选调用名（`noteDriftCandidates`），在 `model_end` 收尾块之后、参数已完整时立即取消 SSE 流并显式 `agent.stop`；已捕获的调用照常交给宿主执行，随后丢弃该 CLI 会话（映射 forget），下一回合以新会话全量渲染，模型只会看到真实结果。`tool_validation_error` 作为兜底截断（此时可能已写入一条伪造记录，但会话随即被丢弃，污染不外溢）。
+- **不误伤**：白名单 `exposedNativeTools` 中的名字与 MCP 中转外壳（`CallMcpTool`）不算漂移，继续走既有路径；标记块协议（`<<<catpaw_tool_call>>>`）永远不触发截断。
+- **可观测与自愈**：doctor 新增「漂移截断（名字）」一行；下一回合自动注入纠正提醒，说明该写法会被本地客户端接管并污染上下文，要求只用标记块。
+- **真机验收**：模型首轮即用结构化原生调用 → 截断且 CLI 帧中无 `tool_validation_error`、无 `turn_end`；次轮 `agent.start` 不带 `conversationId`、模型自述「上轮是格式问题，这次用标记块」并交付完整 `pwsh` 调用；第三轮连续性自动恢复，全程无「工具不可用」表述，单步 6–7 秒。
+- **测试**：新增 `drift-cutover.test.mjs`（11 例，含分片参数不被执行、relay 豁免、白名单+连续性、映射丢弃三轮验证、同 chunk 截断、纠正文案）；`native-toolcall.test.mjs` / `orphan-marker.test.mjs` 中两个断言旧契约（同回合后续响应仍被投递）的用例改写为截断后的新契约。全套 773 项 0 失败。
+- **边界处理**：参数始终不配平的调用不会被"修复"后执行——该卡片改写为一条文本说明（宿主装配器以首个 block-end 为最终块，半截调用因此不会变成可执行调用）；`model_end` 之后缓冲的帧在截断时一并丢弃，不在流尾重放；映射在**决定截断时**即删除，避免中止路径留下指向半程会话的干净标记。
 
 ### 工程门禁接入 + adapter 拆分出失败分类模块（2026-11-29）
 - **新增零依赖门禁脚本**（`scripts/`）：`check-syntax.mjs`（全仓库逐文件 `node --check`，跳过构建残留与打包二进制）、`lint.mjs`（空 catch、行尾空白、Tab 缩进、CRLF、`var`、超长行、`lib/` 内 console；支持 `// intentional:` 行级豁免与 `--json`）、`clean.mjs`（默认 dry-run，仅 `--yes` 才删除）、`version-check.mjs`（主包 / 平台子包 / `optionalDependencies` 三处版本一致，不一致退出码 1）。`package.json` 相应补 `check` / `lint` / `test` / `test:serial` / `test:gate` / `verify` / `verify:posix` / `clean` / `version:check` 九个入口。

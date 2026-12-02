@@ -1,6 +1,6 @@
 {
   "name": "dsh-catpaw",
-  "version": "1.18.0",
+  "version": "1.19.0",
   "private": true,
   "description": "CatPaw（妙手）model bridge for DeepSeek Harness: exposes the CatPaw agent's models as a selectable LLM provider.",
   "type": "module",
@@ -22,12 +22,17 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./assets/icon-512.png"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.0"
   },
   "files": [
     "cordis.patch.yml",
     "index.js",
+    "client.js",
     "lib/",
     "locale/*.json",
     "login.mjs",
@@ -35,11 +40,20 @@
     "assets/icon-512.png"
   ],
   "optionalDependencies": {
-    "@dsh-catpaw/cli-win32-x64": "1.18.0"
+    "@dsh-catpaw/cli-win32-x64": "1.19.0"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   }
 }

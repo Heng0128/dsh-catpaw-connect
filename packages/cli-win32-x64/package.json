@@ -1,6 +1,6 @@
 {
   "name": "@dsh-catpaw/cli-win32-x64",
-  "version": "1.18.0",
+  "version": "1.19.0",
   "description": "catpaw-cli (Windows x64) for dsh-catpaw — the packaged fallback CLI, split out of the main package so its 110 MB PE binary no longer ships inside the main tarball.",
   "license": "UNLICENSED",
   "os": [
