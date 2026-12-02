@@ -150,11 +150,13 @@ test("a call cut off mid-arguments is closed with what it had", async (t) => {
   assert.equal(ends[0].block.arguments, '{"command":"pw');
 });
 
-test("a second model response's first call does not inherit the previous one's arguments", async (t) => {
+test("a foreign structured call ends the turn before a later response can run", async (t) => {
   // The CLI numbers each response's calls from 0 and emits `model_start` before
-  // each one, so a later response's first call must not land on the earlier
-  // response's state — keying by `index` alone made `publishedArgs` accumulate
-  // into `{"command":"a"}{"command":"b"}`, which the host then rejected.
+  // each one. Once one of its responses carries a structured call it cannot
+  // execute, the cutover ends the turn at that `model_end`, so the loop never
+  // reaches a second response — which is the whole point: the earlier design
+  // kept draining it, and every extra response was another chance for the CLI
+  // to record a failure and re-prompt the model.
   const adapter = mountStream(t, [
     { type: "model_start", data: { turn: 1 } },
     { type: "model_chunk", data: { toolCalls: [{ index: 0, toolCallId: "c1", toolName: "dsh_pwsh", toolParams: '{"command":"a"}' }] } },
@@ -166,9 +168,12 @@ test("a second model response's first call does not inherit the previous one's a
   ]);
   const chunks = await run(adapter);
   const ends = callEnds(chunks);
-  assert.equal(ends.length, 2);
+  assert.equal(ends.length, 1, "only the first response is delivered");
   assert.deepEqual(JSON.parse(ends[0].block.arguments), { command: "a" });
-  assert.deepEqual(JSON.parse(ends[1].block.arguments), { command: "b" });
+  assert.ok(
+    !JSON.stringify(chunks).includes("command\":\"b"),
+    "the cut-over second response must not leak into the host",
+  );
 });
 
 test("a structured call with no arguments still opens and closes its block", async (t) => {
@@ -793,7 +798,10 @@ test("an alias-remapped native call folds a partial local marker card", async (t
   assert.deepEqual(JSON.parse(ends[0].block.arguments), { file_path: "x" });
 });
 
-test("a native call does not disable text-only DSML calls in later responses", async (t) => {
+test("the cutover wins over a later text-only DSML response", async (t) => {
+  // The first response's structured call is one the CLI cannot run, so the turn
+  // ends at its `model_end`. A second response carrying a text DSML call would
+  // previously still be delivered; now it must not be reached at all.
   const grep = { name: "grep", description: "Search.", parameters: { type: "object", properties: { pattern: { type: "string" } } } };
   const invoke = '<｜｜DSML｜｜ invoke name="dsh_grep"><｜｜DSML｜｜ parameter name="pattern">TWO</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke>';
   const adapter = mountStream(t, [
@@ -808,8 +816,14 @@ test("a native call does not disable text-only DSML calls in later responses", a
     { type: "model_end", data: {} },
     { type: "agent_end", data: { reason: "completed" } },
   ]);
-  const ends = callEnds(await run(adapter, [grep]));
-  assert.deepEqual(ends.map((end) => JSON.parse(end.block.arguments).pattern), ["ONE", "TWO"]);
+  const chunks = await run(adapter, [grep]);
+  const ends = callEnds(chunks);
+  assert.deepEqual(
+    ends.map((end) => JSON.parse(end.block.arguments).pattern),
+    ["ONE"],
+    "only the pre-cutover response reaches the host",
+  );
+  assert.ok(!JSON.stringify(chunks).includes("TWO"), "the later DSML call must not be rendered");
 });
 
 test("authoritative native calls do not discard a distinct completed marker call", async (t) => {

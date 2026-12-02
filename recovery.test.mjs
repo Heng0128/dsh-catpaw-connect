@@ -168,11 +168,15 @@ function undiciSocketDeath() {
 // a total-elapsed model would have cut this turn, a silence model cannot.
 // ---------------------------------------------------------------------------
 test("a long thinking turn that keeps emitting frames is never cut", async (t) => {
+  // Windows are generous on purpose: the point is "progress re-arms the
+  // watchdogs", and the suite runs files in parallel, so a tight window turns
+  // CPU contention into a flake (measured: failed 1 in 4 full-suite runs).
+  // The watchdog-firing behaviour itself has its own cases below.
   const adapter = mount(t, {
-    firstByteTimeoutMs: 1500,
-    firstByteThinkingTimeoutMs: 1500,
-    byteIdleTimeoutMs: 1500,
-    semanticIdleTimeoutMs: 1500,
+    firstByteTimeoutMs: 6000,
+    firstByteThinkingTimeoutMs: 6000,
+    byteIdleTimeoutMs: 6000,
+    semanticIdleTimeoutMs: 6000,
   });
   const frames = Array.from({ length: 25 }, (_, i) => ({
     type: "model_chunk",

@@ -46,7 +46,9 @@ test("the tool section advertises the dsh_ alias and a worked example", () => {
   ]);
   assert.match(section, /- dsh_bash: Run a shell command\./);
   assert.match(section, /参数: \{command:string\}/);
-  assert.match(section, /\[\{"name":"dsh_bash","arguments":\{"command":"ls"\}\}\]/);
+  // 原生通道优先：示例是 XML invoke/parameter，不是自定义标记块
+  assert.match(section, /<invoke name="dsh_bash">/);
+  assert.match(section, /<parameter name="command">ls<\/parameter>/);
   assert.match(section, /自带的工具[\s\S]*全部被禁用/);
   assert.match(section, /dsh_ 前缀/);
 });
@@ -617,6 +619,24 @@ test("a tool call whose arguments arrived as an object is still readable", async
   // the transcript now shows the protocol itself, not a look-alike
   assert.match(rendered, /<<<catpaw_tool_call>>>\[\{"name":"dsh_bash","arguments":\{"command":"ls"\}\}\]<<<end_catpaw_tool_call>>>/);
   assert.doesNotMatch(rendered, /object Object/);
+});
+
+test("assistant prose is scrubbed of protocol fragments; tool results are not", async () => {
+  const { renderMessage } = await import("./lib/prompt.mjs");
+  const limits = { messageChars: 20000, toolResultChars: 4000 };
+  const dirty = "先看这里。\n<<<catpaw_tool_call>>\n<<<end_catpaw_tool_call>>>\n然后继续。";
+  const assistant = renderMessage({ role: "assistant", content: [{ type: "text", text: dirty }] }, limits);
+  assert.doesNotMatch(assistant, /<<<|>>>/, "fragments never reach the next prompt as examples");
+  assert.match(assistant, /先看这里/);
+  assert.match(assistant, /然后继续/);
+
+  // Tool results may legitimately quote the protocol (a file that contains it),
+  // so they keep their bytes.
+  const quoted = renderMessage(
+    { role: "tool", toolCallId: "c-1", content: [{ type: "text", text: `读到 <<<catpaw_tool_call>>> 字样` }] },
+    limits,
+  );
+  assert.match(quoted, /<<<catpaw_tool_call>>>/);
 });
 
 test("a tool result keeps its error flag and its call id", async () => {
@@ -1436,12 +1456,15 @@ test("the worked example prefers the shell and carries pwsh's required args", ()
   ];
   const section = renderToolSection(pwshOnly);
   // a bare `{"command":"dir"}` would be an INVALID_ARGS on the host's pwsh
-  // schema: the example must carry `description`
-  assert.match(section, /\[\{"name":"dsh_pwsh","arguments":\{"description":"List files","command":"dir"\}\}\]/);
-  assert.match(section, /示例（要执行 ls 时，输出且只输出这一块）/);
+  // schema: the XML example must carry `description`
+  assert.match(section, /<invoke name="dsh_pwsh">/);
+  assert.match(section, /<parameter name="description">List files<\/parameter>/);
+  assert.match(section, /<parameter name="command">dir<\/parameter>/);
+  assert.match(section, /示例（要调用时，输出且只输出这一段）/);
   // bash still gets the command-only example, and its line says `dsh_bash`
   const bashSection = renderToolSection([TOOL]);
-  assert.match(bashSection, /\[\{"name":"dsh_bash","arguments":\{"command":"ls"\}\}\]/);
+  assert.match(bashSection, /<invoke name="dsh_bash">/);
+  assert.match(bashSection, /<parameter name="command">ls<\/parameter>/);
 });
 
 test("a table without any shell examples a no-required-arg tool with {} args", () => {
@@ -1457,9 +1480,10 @@ test("a table without any shell examples a no-required-arg tool with {} args", (
       parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
     },
   ]);
-  // no-required-arg `todo_write` wins over the required-arg `web_search`
-  assert.match(section, /\[\{"name":"dsh_todo_write","arguments":\{\}\}\]/);
-  assert.match(section, /示例（调用该工具时，输出且只输出这一块）/);
+  // no-required-arg `todo_write` wins over the required-arg `web_search`;
+  // {} args means the XML example simply carries no parameter lines
+  assert.match(section, /<invoke name="dsh_todo_write">/);
+  assert.match(section, /示例（要调用时，输出且只输出这一段）/);
   assert.doesNotMatch(section, /要执行 ls 时/);
 });
 

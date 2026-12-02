@@ -109,6 +109,61 @@ test("warmup is self-gated: a second call inside the window does not probe again
   }
 });
 
+test("idle probes back off on a ladder and real traffic resets it", async () => {
+  const server = fakeServer();
+  let calls = 0;
+  const originalFetch = globalThis.fetch;
+  const originalNow = Date.now;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return { ok: true, status: 200, body: fakeStream() };
+  };
+  let now = originalNow();
+  Date.now = () => now;
+  const at = (ms) => {
+    now += ms;
+  };
+  try {
+    server.touch();
+    at(45_000);
+    await server.warmup();
+    assert.equal(calls, 1, "the first idle probe lands on the floor");
+
+    at(60_000); // 60s since the probe < the second rung (120s)
+    await server.warmup();
+    assert.equal(calls, 1, "inside the second rung nothing probes");
+    at(60_000); // 120s since the probe
+    await server.warmup();
+    assert.equal(calls, 2, "the second rung admits one probe");
+
+    at(180_000); // 180s < the third rung (300s)
+    await server.warmup();
+    assert.equal(calls, 2);
+    at(120_000); // 300s since the probe
+    await server.warmup();
+    assert.equal(calls, 3);
+
+    at(300_000); // 300s < the cap (600s)
+    await server.warmup();
+    assert.equal(calls, 3, "the ladder is capped");
+    at(300_000); // 600s since the probe
+    await server.warmup();
+    assert.equal(calls, 4);
+
+    // Real usage restarts the backoff: the next probe is one floor away again.
+    server.touch();
+    at(1_000);
+    await server.warmup();
+    assert.equal(calls, 4, "right after traffic the gate still holds");
+    at(45_000);
+    await server.warmup();
+    assert.equal(calls, 5, "and the floor applies again");
+  } finally {
+    Date.now = originalNow;
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("warmup skips while a call is in flight", async () => {
   const server = fakeServer();
   server.inflight = 1;

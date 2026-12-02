@@ -90,7 +90,7 @@ $env:CATPAW_CLI = "$env:LOCALAPPDATA\CatPaw\resources\app.asar.unpacked\node_mod
 
 档位与上下文抄自妙手 `model-types` 接口里每个模型自己的 `parameterDefinitions`（插件另挂 10 分钟线上缓存，上游改档位/改窗口时跟着走；下表是最近一次线上实况）：
 
-模型别名（如 LongCat-2.5 的旧 `10002544`）先定位到配置中的 canonical 行，再合并该行的线上/落盘元数据；发往 CLI 使用 canonical ID，未知 ID 保持原值。CatPaw 不广告 `defaultMaxTokens`；显式 `maxTokens`、`temperature`、`stop` 因没有已验证的 CatPaw 映射而永久拒绝，统一报 `UNSUPPORTED_REQUEST_CONTROLS`，且不会发起 `agent.start`。模型行的 `maxTokens` 仅是目录字段。
+模型别名（如 LongCat-2.5 的旧 `10002544`）先定位到配置中的 canonical 行，再合并该行的线上/落盘元数据；发往 CLI 使用 canonical ID，未知 ID 保持原值。请求里的 `maxTokens` / `temperature` / `stop` 没有已验证的 CatPaw 映射，桥**忽略**它们（每轮最多一次 debug 记录），回合照常进行——早先是直接报 `UNSUPPORTED_REQUEST_CONTROLS` 拒绝整轮，结果任何设置了 `maxTokens` 的宿主档案都拿不到一个 token。桥不广告 `defaultMaxTokens`；模型行的 `maxTokens` 仅是目录字段。
 
 | modelType | 名称 | 推理等级 | 上下文 | 积分倍率 |
 |---|---|---|---|---|
@@ -176,17 +176,37 @@ LongCat-2.5 一条；其余带积分倍率的模型被挡住，但随时可以�
 | `excludeNativeTools` | `true` | 关掉妙手自带的工具（23 名内置名单，含 Windows 的 `powershell` 与知识库检索三件套）。`true` = 「全排除」意图：内置名单 + **服务起来后动态补排名单外新工具**（`agent.getAvailableTools` 发现、`server.configure` 补排）；显式数组 = 只排你列的名字，不自动扩；`false` 保留全部原生工具。`exposedNativeTools` 非空时本键被白名单取代 |
 | `exposedNativeTools` | `[]` | 原生工具**白名单**（发给 CLI 的 `includeTools`）：只列只读工具（`read_file`/`glob_file_search`/`list_dir`/`grep`/`read_lints`/`fetch_rules`）时模型拿到本地只读能力，写/Shell 仍归 DSH 审批；含 `web_fetch`/`web_search`/知识库检索（`docs_search`/`fetch_docs`/`km_search`）即网络出口，含任何写类即裸奔——doctor 按组合报 ℹ/⚠ |
 | `conversationContinuity` | `true` | **会话连续性（1.8.0）**：同一 DSH 会话的后续轮只发新增消息、沿用 CLI 自己的磁盘会话（妙手 App 多轮对话的同款机制）——长会话不再每轮重传整段历史，120K 截断不再吞旧消息，后端提示词缓存才用得上。DSH 侧改过历史、换模型/目录/账号或上一轮没跑完时自动回退全量渲染（安全网）；映射落盘，DSH 重启不丢。`false` 回到每轮全量 |
+| `localFastPath` | `true` | **本地确定性快速通道**：列目录 / 按模式找文件 / 读一个明确路径这类高频只读请求直接合成宿主工具调用块，跳过整个后端模型回合（实测后端 TTFT+解码约 6.5–9.5s，命中后毫秒级出结果）。解析保守：辅助请求、疑问/否定/分析类语句、非纯文本消息、拿不准的路径一律回退原模型路径；只接受真实提供且 schema 兼容的只读工具（参数键按目标工具 schema 推导）；名字或 schema 可识别的写/删/Shell/网络类工具会被拒绝，schema 不可见的自定义工具按保守规则回退模型路径。环境变量 `CATPAW_DISABLE_LOCAL_FAST_PATH=1` 强制关闭 |
 | `conversationIndexPath` | `~/.meituan-catpaw/dsh-bridge/conversations.json` | 会话映射（DSH 会话 → CLI 会话 id + 前缀指纹）的落盘位置；100 条上限。每次写入先与现有磁盘条目合并，再经唯一临时文件原子替换 |
 | `systemPrompt` | `transcript` | `transcript` 把 DSH 的 system prompt 放进 `<system>`；`none` 保留妙手原生提示 |
 | `maxPromptChars` | `120000` | 单轮 prompt 字符预算，超出丢最旧的消息 |
 | `toolResultChars` | `4000` | 单条工具结果上限，超出时保留首尾、省略中间 |
 | `messageChars` | `20000` | 单条消息截断 |
-| `timeoutMs` / `idleTimeoutMs` | `600000` / `300000` | 总超时 / 无**内容帧**超时（心跳帧不算进展） |
+| `timeout.firstByteMs` / `thinkingFirstByteMs` | `300000` / `900000` | 首字节静默：非思考请求 / 思考请求（覆盖排队、冷启动、长 CoT） |
+| `timeout.byteIdleMs` | `600000` | socket **字节静默**上限：只回答「连接是不是已经死了」。心跳也算字节，所以光有心跳不会触发这一层——那正是僵尸流层存在的理由 |
+| `timeout.semanticIdleMs` | `1800000`（`0`=关） | **僵尸流**上限：socket 还开着但只有生命周期帧（心跳等）、没有真语义帧；这一层才是「模型卡住不动」的判定 |
+| `timeout.hardCapMs` | `21600000`（`0`=关） | 进程级硬上限（6h）。**总时长墙已删除**：旧的 600s 「总超时」不再存在，五层全部只测静默、不测时长，健康的长回答不会被拖慢 |
+| `timeout.maxResponseBytes` | `33554432`（32MB，`0`=关） | **体量维度**：静默层只管「有没有在动」，失控生成会一路畅通直到把连接灌爆。超过即中止该轮（报「数据量超过上限」，非网络故障），并丢弃该 CLI 会话避免半成品历史被续接 |
+| `timeoutMs` / `idleTimeoutMs` | `21600000` / `600000` | **已弃用的扁平别名**（仍可读，加载时提示迁移）：`timeoutMs` → `hardCapMs`；`idleTimeoutMs` → `byteIdleMs` |
+| `retry.maxHostAttempts` / `retry.maxBackendRetries` | `3` / `3` | 宿主重试预算 / 插件内部后端重试预算（哪些码可重试见 §故障排查） |
+| `retry.backoff.baseMs` / `capMs` | `1000` / `30000` | 退避基数与封顶（另含抖动） |
+| `thinking.budgetTokens` | `8192`，且**仅在显式设置时生效** | 把思考档位钳到不超过该 token 预算；不设 = 按模型默认档位（`thinking.enabled=false` 可直接关闭思考） |
+| `visibility.progressIntervalMs` | `10000`（`0`=关） | 本地进度节奏（debug/doctor），不进上下文——宿主没有状态通道，写进正文会污染下一轮 |
+| `toolNameAliases` | `[]` | 自定义工具名别名表（缓解模型把 `dsh_pwsh` 写成 `pwsh` 之类的漂移） |
 | `warmup` | `true` | 空闲时用免费模型做后台预热；仅显式 `false` 关闭 |
 | `directory` | 会话 cwd | 覆盖妙手的工作目录 |
 | `debug` | `false` | 打印 CLI 的 stdout/stderr |
 
-`timeoutMs`、`idleTimeoutMs`、`maxPromptChars`、`toolResultChars`、`messageChars` 只接受正安全整数；非法值回退到表中默认值。
+`maxPromptChars`、`toolResultChars`、`messageChars` 只接受正安全整数；`timeout.*` 与 `retry.backoff.*` 接受正整数，`semanticIdleMs` / `hardCapMs` / `visibility.progressIntervalMs` 额外允许 `0`（=关闭该层）。非法值一律回退到表中默认值。
+
+### 设置页面板
+
+本插件在宿主里有两个 surface，按官方约定分工（参考 `dsh-client-ui-settings` / `ui-plugin-manager` 的说明）：
+
+- **插件页（Plugins）→ 行级配置**：宿主约定「自带配置的插件把配置渲染在插件页而不是设置里」。`client.js` 经 `ctx.configForms.whileServed(["dsh-catpaw"])` 注册 `plugins.row.config`（键 `dsh-catpaw#dsh-catpaw`），该行走「配置」进入本页。页面是**暂存表单**：模型（隐藏付费开关 + 逐模型白名单 + 搜索/全选/不限制 + 「展示 x/y」实时计数）与会话与思考（连续性 / 预热 / 调试 / 系统提示 / 权限模式 / 思考预算 / 三档字符上限）；被用户覆盖的字段带**已覆盖**chip 与**恢复默认**（提交 `unset`），数字留空同样表示恢复默认；选中 `bypassPermissions` / `unsafeBypassPermissions` 会在字段下给风险警示；非法输入在**字段下方**报错并阻止保存，底部**保存 / 放弃修改**栏是唯一写入口（附「修改暂存在本页」说明）。写入走 `ctx.configForms.get("dsh-catpaw").mutate(ops, revision)`——schema 校验、revision 冲突保护、共享镜像自动刷新。
+- **设置页（Settings）→ 「CatPaw（妙手）· 状态」**：只读面板。指标卡概览（CLI / 账号 / 本地服务 / 模型目录）+ 诊断列表（最近一次调用 / 原生工具表面 / 弃用键）+ 手动刷新，顶部指引去插件页配置。数据来自 Host 侧 `/api/dsh-catpaw/status` 只读桥（`lib/panel-api.mjs`，挂在宿主 `webServer` 上，有 `connection.requestRejection` 时先过门禁）。登录态只上报存在性 / 账号名 / 更新时间，不含 token。
+
+此外 DSH 设置页仍会把 Config schema 里 `.volatile()` 的字段投影成自动表单（26 个可热改字段）。三条路径写的是同一份 Loader 配置：`configForms`（插件页）与自动表单都经宿主 settings 文档（schema 校验 + revision），`catpaw_config` agent 工具仍走 `configEditor.edit(entry, …)`。连接面字段（`cliPath` / `authPath` / `baseURL` / `gateway`）只走配置文件。
 
 线上模型目录的内存与落盘镜像都按归一化绝对 `authPath` + 归一化 `baseURL` 分桶；落盘路径为 `<authPath 所在目录>/dsh-bridge/live-catalog-<SHA-256 profile 哈希>.json`，文件内含并校验 profile 身份，通过唯一临时文件原子替换。
 
@@ -258,7 +278,7 @@ node scripts/acceptance-host-tools.mjs
 | 报"catpaw-cli 没有执行权限"（POSIX） | 二进制丢了 +x。插件会自己 `chmod +x` 并重试一次；仍失败再手动 `chmod +x` 那份文件 |
 | 报"找不到 catpaw-cli" | 用 `cliPath` 指到你那份二进制；包内自带的是 Windows x64 的 `.exe` |
 | 报"平台不匹配"（doctor 的 `catpaw-cli` 行带 ⚠） | 解析到的那份二进制不是给当前平台的。Windows 上装了妙手就自动用它的 `catpaw-cli.exe`；没装（或想换一份）就用 `cliPath` / `CATPAW_CLI` 指过去 |
-| 一直转圈，最后超时 | 后端卡住或网络抖动。默认 5 分钟无内容帧就中止，并在已知 `conversationId` 时通知后端停止；可调 `idleTimeoutMs` / `timeoutMs` |
+| 一直转圈，最后超时 | 后端卡住或网络抖动。默认按三层静默判定中止：`byteIdleMs`（600s，socket 完全没字节=连接已死）、`semanticIdleMs`（1800s，只有心跳没有真语义帧=僵尸流）、`hardCapMs`（21600s 进程级兜底）；中止时若已知 `conversationId` 会通知后端停止。可调 `timeout.byteIdleMs` / `timeout.semanticIdleMs` / `timeout.hardCapMs` |
 | 长会话后模型忘了前面说过什么 | 1.8.0 起会话连续性默认开：历史留在 CLI 的磁盘会话里，后续轮只发增量，不再受 12 万字符单轮预算截断。仍忘的话先 `catpaw_doctor` 看「上一次调用」——没有 `· 增量续接` 说明这一轮走了全量（改过历史/换了模型），全量路径仍受 `maxPromptChars` 截断；有则看 CLI 自己是否触发了上下文压缩（遥测里的 `压缩 ×N`） |
 | 工具结果的中间部分不见了 | 单条结果超过 `toolResultChars`（默认 4000）时保留首尾、省略中间 |
 
@@ -266,7 +286,7 @@ node scripts/acceptance-host-tools.mjs
 
 - 模型请求是本机 `catpaw-cli` 进程，只绑 `127.0.0.1`，只有本机能调。
 - 工具调用依赖模型遵守结构化或文本协议。妙手自带的原生工具（23 名内置名单，另加运行时动态发现）在启动 CLI 时就被排除了，所以模型只能走桥接的结构化 `toolCalls` 或标记协议；偶发情况下它仍会吐自己的原生 XML（插件照样解析），或干脆用纯文本回答——后者重发一次通常就成。LongCat-2.5 与 DeepSeek-V4.1-Flash 实测可用。
-- 后端偶尔会卡住（不发内容帧）。默认 5 分钟没有任何内容帧就中止该轮，并在已知 `conversationId` 时向后端发 `agent.stop`，不会一直转圈。
+- 后端偶尔会卡住（不发内容帧）。默认由 `timeout.byteIdleMs`（600s）与 `timeout.semanticIdleMs`（1800s，专抓只发心跳的僵尸流）判定中止，另有 `hardCapMs`（21600s）兜底；中止时若已知 `conversationId` 就向后端发 `agent.stop`，不会一直转圈。
 - 个人账号 token 无法自动续期，到期需重新扫码。
 - 1.8.0 起同一会话的后续轮只发增量（历史在 CLI 的磁盘会话里），**首轮**与**回退全量**（编辑过历史、换模型/目录/账号、上一轮没跑完）仍会把整段对话渲染进 prompt，受 `maxPromptChars` 截断——所以「同一会话连续多轮」比「每轮开新会话」省得多，长任务尽量在一个会话里做完；`conversationContinuity: false` 可关回每轮全量。
 - 会话索引写入前会合并磁盘与本地状态，合并与原子替换都在 `conversations.json.lock` 目录锁内完成（原子 rename 发布、按属主 pid 回收陈旧锁、2 秒超时）；抢不到锁时跳过本次写入而不是覆盖，下一轮照常重试。

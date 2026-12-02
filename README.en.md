@@ -172,8 +172,16 @@ The row config (see `cordis.patch.yml`) accepts:
 | `hidePaidModels` | `true` | The picker shows only the free tier (`rate: 0`); `false` restores the whole catalogue. See [Picker visibility](#picker-visibility) |
 | `enabledModelIds` | `[]` (all) | Whitelist of modelType ids the picker may show; an empty array means all |
 | `warmup` | `true` | Best-effort idle server warmup; only an explicit `false` disables it |
-| `timeoutMs` | `600000` | Whole-call timeout |
-| `idleTimeoutMs` | `300000` | Timeout with no *content* frame; keep-alives do not count as progress |
+| `timeout.firstByteMs` / `thinkingFirstByteMs` | `300000` / `900000` | First-byte silence for non-thinking / thinking requests (covers queueing, cold start, long CoT) |
+| `timeout.byteIdleMs` | `600000` | Socket **byte-silence** cap — answers only "is the connection dead?"; keep-alives are bytes too, so they keep this layer alive |
+| `timeout.semanticIdleMs` | `1800000` (`0` = off) | **Zombie-stream** cap: socket open but only lifecycle frames (keep-alives), no real semantic frame — this is the layer that notices a stalled model |
+| `timeout.hardCapMs` | `21600000` (`0` = off) | Process-level hard backstop (6h). **The total-duration wall is gone**: the old 600s whole-call timeout no longer exists; all five layers measure *silence*, never duration |
+| `timeoutMs` / `idleTimeoutMs` | `21600000` / `600000` | **Deprecated flat aliases** (still read, migration hinted at load): `timeoutMs` → `hardCapMs`; `idleTimeoutMs` → `byteIdleMs` |
+| `retry.maxHostAttempts` / `retry.maxBackendRetries` | `3` / `3` | Host retry budget / in-plugin backend retry budget (retryable codes in Troubleshooting) |
+| `retry.backoff.baseMs` / `capMs` | `1000` / `30000` | Backoff base and cap (jitter on top) |
+| `thinking.budgetTokens` | `8192`, **effective only when set explicitly** | Clamps the effort tier to that token budget; unset = model default (`thinking.enabled=false` disables thinking entirely) |
+| `visibility.progressIntervalMs` | `10000` (`0` = off) | Local progress cadence for debug/doctor; never enters the context (the host has no status channel) |
+| `toolNameAliases` | `[]` | Custom tool-name alias table (softens drift like `pwsh` vs `dsh_pwsh`) |
 | `systemPrompt` | `transcript` | `transcript` puts DSH's system prompt in a `<system>` block; `none` keeps CatPaw's native prompt |
 | `maxPromptChars` | `120000` | Total prompt budget; oldest messages are dropped and oversized ones clipped to stay under CatPaw's request limit (HTTP 413) |
 | `toolResultChars` | `4000` | Per-tool-result limit; head and tail are kept, the middle is elided |
@@ -181,9 +189,18 @@ The row config (see `cordis.patch.yml`) accepts:
 | `directory` | session cwd | Override CatPaw's working directory |
 | `debug` | `false` | Log the CLI server's stdout/stderr to the host console |
 
-Per-request `maxTokens`, `temperature`, and `stop` are unsupported: supplying any of them fails permanently with `UNSUPPORTED_REQUEST_CONTROLS` before backend work, and `defaultMaxTokens` is not advertised to DSH. `timeoutMs`, `idleTimeoutMs`, `maxPromptChars`, `toolResultChars`, and `messageChars` accept only positive safe integers; invalid values fall back to their defaults.
+Per-request `maxTokens`, `temperature`, and `stop` have no verified CatPaw mapping, so the bridge **ignores** them (one debug line per round) and the turn proceeds — refusing the whole round used to make any host profile that sets `maxTokens` unusable. `defaultMaxTokens` is not advertised to DSH. `maxPromptChars`, `toolResultChars`, and `messageChars` accept only positive safe integers; `timeout.*` and `retry.backoff.*` take positive integers, with `0` additionally allowed for `semanticIdleMs` / `hardCapMs` / `visibility.progressIntervalMs` (that layer off). Invalid values fall back to their defaults.
 
 Host cancellation reaches login, all bridge tools, server-health checks, native-tool discovery, slot-acquisition waits, and in-flight requests. Discovery is shared internally while each waiter cancels independently with its exact abort reason; stop, hung-process revival, and natural owned-process exit reset that process's discovery state. The conversation index re-reads and merges disk state before its unique-temp atomic write, so sequential stale instances do not erase newer entries. App local-service discovery is the exception: it does not consume the host signal, so its read-only probes continue until their own timeout even after the doctor tool stops waiting.
+
+### Settings page
+
+The DSH settings surface for this plugin follows the host's own conventions (see `dsh-client-ui-settings` / `ui-plugin-manager`), split across two places:
+
+- **Plugins page → row configuration**: per the host rule "a plugin that carries its own configuration renders it on the Plugins page rather than in Settings". `client.js` registers `plugins.row.config` (key `dsh-catpaw#dsh-catpaw`) through `ctx.configForms.whileServed(["dsh-catpaw"])`, so the row gains a Configure entry. The page is a **staged form**: models (hide-paid switch + per-model whitelist with search, select-all / no-restriction shortcuts and a live "x/y shown" count) and session & thinking (continuity / warm-up / debug / system prompt / permission mode / thinking budget / three character caps). User-overridden fields carry an **Overridden** chip with **Reset to default** (`unset`), and blanking a number means the same; picking `bypassPermissions` / `unsafeBypassPermissions` shows a risk warning under the field; invalid input reports under the field and blocks saving; a **Save / Discard** bar ("edits are staged until you save") is the only write path. Writes go through `ctx.configForms.get("dsh-catpaw").mutate(ops, revision)` — schema validation, revision fencing and shared-mirror refresh included.
+- **Settings page → "CatPaw · Status"**: a read-only panel. Metric cards (CLI / account / local server / catalogue), diagnostics (last call / native-tool surface / deprecated keys) and manual refresh, with a banner pointing to configuration on the Plugins page. Data comes from the host-side `/api/dsh-catpaw/status` bridge (`lib/panel-api.mjs`, a read-only prefix route on the host `webServer`, gated by `connection.requestRejection` when present). Sign-in reporting carries presence, account name and timestamp only — never tokens.
+
+The auto-generated `.volatile()` form still exists; both it and the Plugins-page form write the same Loader config through the host settings document (`catpaw_config` agent tool keeps using `configEditor.edit(entry, …)`). Connection targets (`cliPath` / `authPath` / `baseURL` / `gateway`) stay file-only.
 
 `permissionMode` controls CatPaw's own tool loop. `dontAsk` works for read-only file tools; `bypassPermissions` lets CatPaw edit files and run commands without an approval UI. Use the latter only if you intend CatPaw to act on this machine.
 
@@ -232,13 +249,13 @@ The acceptance script starts a real headless host, creates fresh random file-bac
 | Answers stop halfway, or a paragraph repeats | The 1.0.x streaming bug (deltas read as snapshots). Fixed in 1.1.0 — check which version is installed |
 | The model says it will run something and then does nothing | It may have called one of CatPaw's own tools. Keep `excludeNativeTools: true` unless you intentionally chose an array, `false`, or a whitelist |
 | `安全拒绝调用` / residual native tools | Discovery confirmed native tools remain visible under the default exclude-everything intent. Update the CLI or correct `excludeNativeTools`; real calls stay blocked until then |
-| `UNSUPPORTED_REQUEST_CONTROLS` | The caller supplied `maxTokens`, `temperature`, or `stop`. Remove the unsupported control; retrying unchanged will fail again |
+| Request controls ignored (`maxTokens` / `temperature` / `stop`) | No verified CatPaw mapping, so they are dropped with one debug line and the round proceeds (older builds refused the whole turn with `UNSUPPORTED_REQUEST_CONTROLS`). Set them via the model's own knobs if you need them |
 | `interaction_pending` | `permissionMode` is a mode that needs a human. Use `dontAsk` |
 | 401 / 403, or "the login may have expired" | The token expired. Ask the agent for `catpaw_login` |
 | Something is wrong but unclear | Ask the agent for `catpaw_doctor`: CLI path, credential, gateway, catalogue drift, local server, effective settings |
 | "catpaw-cli 没有执行权限" (POSIX only) | The binary lost its executable bit. The plugin chmods it and retries once; if it still fails, `chmod +x` it yourself |
 | "找不到 catpaw-cli" | Point `cliPath` at your binary; the bundled one is a Windows x64 `.exe` |
-| It spins and then times out | The backend stalled. Five minutes without a content frame aborts the turn and stops the backend run; tune `idleTimeoutMs` / `timeoutMs` |
+| It spins and then times out | The backend stalled. Silence layers abort the turn: `timeout.byteIdleMs` (600s, no bytes at all), `timeout.semanticIdleMs` (1800s, keep-alives but nothing semantic — the zombie stream), `timeout.hardCapMs` (21600s backstop); the backend run is stopped when a `conversationId` is known |
 | Long sessions lose earlier context | Since 1.8.0 conversation continuity is on by default: history lives in the CLI's on-disk conversation and later turns send only the delta, so the 120k single-prompt budget no longer eats old messages. Still forgetting? Ask the agent for `catpaw_doctor` — the "last call" line shows `· 增量续接` for a delta turn; a full-render turn (edited history, changed model) is back under the `maxPromptChars` budget, and the CLI's own compaction shows up as a `压缩 ×N` telemetry suffix |
 | A tool result is missing its middle | Results over `toolResultChars` (4000) keep their head and tail with the middle elided |
 

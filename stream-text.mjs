@@ -39,6 +39,11 @@ export const TOOL_CALL_CLOSE = "<<<end_catpaw_tool_call>>>";
  */
 export const LONGCAT_OPEN = "<longcat_tool_call>";
 export const LONGCAT_CLOSE = "</longcat_tool_call>";
+// Measured 2026-12-03: models usually write the native call as a markdown fence
+// (three backticks + longcat_tool_call), not the tag form. Both shapes must be
+// swallowed by the gate or the whole block leaks into prose.
+export const LONGCAT_FENCE_OPEN = "```longcat_tool_call";
+export const LONGCAT_FENCE_CLOSE = "```";
 
 /** DeepSeek ships its own markup, again as plain text when it has no tools. */
 export const DSML_OPEN = "<\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>";
@@ -53,9 +58,23 @@ export const DSML_CLOSE = "</\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>";
 export const BRACKET_OPEN = "[tool call: ";
 
 /** Default marker set: our block plus the two native formats seen in the wild. */
+/**
+ * Measured on live traffic (2026-12-01): the model sometimes drops the final
+ * `>` of our open marker — `<<<catpaw_tool_call>>` (21 chars) instead of 23. In
+ * one six-hour window that was 11 of 145 marker-bearing assistant texts, and
+ * those carried no structured `tool_use` alongside, so pairing failed twice
+ * over: the fragment printed as prose AND the call was lost. The exact marker
+ * still wins when both match at the same offset (longest-open tie-break in the
+ * drain), and a near-miss that never finds its close falls back to prose at
+ * `RAW_CALL_CAP` instead of holding the text forever.
+ */
+export const TOOL_CALL_OPEN_NEAR_MISS = "<<<catpaw_tool_call>>";
+
 export const DEFAULT_MARKERS = [
   { open: TOOL_CALL_OPEN, close: TOOL_CALL_CLOSE },
+  { open: TOOL_CALL_OPEN_NEAR_MISS, close: TOOL_CALL_CLOSE },
   { open: LONGCAT_OPEN, close: LONGCAT_CLOSE },
+  { open: LONGCAT_FENCE_OPEN, close: LONGCAT_FENCE_CLOSE },
   { open: DSML_OPEN, close: DSML_CLOSE },
   // no closing sequence exists: a NUL can never appear in the text, which
   // keeps the gate from inventing an empty body at offset zero
@@ -875,9 +894,22 @@ export class MarkerGate {
 
   /** Feed a frame; returns the text that became safe to publish. */
   push(part) {
-    const added = this.channel.push(part);
+    let added = this.channel.push(part);
     if (added.length === 0) return "";
     if (this.mode === "tool") {
+      // A near-miss open can be recognised one character early: the frame that
+      // completes `<<<catpaw_tool_call>>` has not delivered the final `>` yet.
+      // If that `>` arrives as the body's first character, fold it back into the
+      // marker (the block really was well-formed) instead of publishing it.
+      if (
+        this.marker !== null &&
+        this.marker.open === TOOL_CALL_OPEN_NEAR_MISS &&
+        this.bodyText.length === 0 &&
+        added.startsWith(">")
+      ) {
+        added = added.slice(1);
+        this.marker = { open: TOOL_CALL_OPEN, close: TOOL_CALL_CLOSE };
+      }
       // H2: the channel only ever EXTENDS (a snapshot frame hands over its
       // extension, a delta appends), and the open marker was captured with
       // everything up to its close of the open already in the channel, so
@@ -890,9 +922,38 @@ export class MarkerGate {
         this.bodyFrames = 0;
       }
       this.#advanceClose(added);
-      return "";
+      return this.#nearMissCapFallback();
     }
     return this.#drain(added);
+  }
+
+  /**
+   * A near-miss open that never meets its close is prose that merely resembles
+   * a block. Past `RAW_CALL_CAP` of body it hands the held span back as text,
+   * so the characters are neither dropped nor buffered without bound. Called
+   * both here (later frames) and straight after the marker was recognised (the
+   * detecting frame can already exceed the cap).
+   */
+  #nearMissCapFallback() {
+    if (
+      this.mode !== "tool" ||
+      this.marker === null ||
+      this.marker.open !== TOOL_CALL_OPEN_NEAR_MISS ||
+      this.closeEnd >= 0 ||
+      this.bodyText.length <= RAW_CALL_CAP
+    ) {
+      return "";
+    }
+    const start = this.markerIndex;
+    this.mode = "text";
+    this.marker = null;
+    this.closeKmp = null;
+    this.bodyText = "";
+    this.#clearRawState();
+    const end = this.channel.length;
+    this.emitted = end;
+    this.frontier = end;
+    return this.channel.sliceRange(start, end);
   }
 
   /** H2 refold: flatten the running body string, content unchanged. */
@@ -1008,7 +1069,14 @@ export class MarkerGate {
       const at = source.indexOf(marker.open, from);
       if (at >= 0) {
         const abs = fullScan ? at : winStart + at;
-        if (index < 0 || abs < index) {
+        // The near-miss open (`<<<catpaw_tool_call>>`) is a PREFIX of the exact
+        // one, so both can match at the same offset; the longer marker wins,
+        // otherwise every well-formed block would be read as the short form.
+        if (
+          index < 0 ||
+          abs < index ||
+          (abs === index && found !== null && marker.open.length > found.open.length)
+        ) {
           index = abs;
           found = marker;
         }
@@ -1033,7 +1101,8 @@ export class MarkerGate {
       this.closeEnd = -1;
       this.bodyAtClose = "";
       this.#seedCloseKmp();
-      return head;
+      // The recognising frame itself can already hold more than the cap.
+      return head + this.#nearMissCapFallback();
     }
     this.frontier = Math.max(this.frontier, L - (this.maxOpen - 1));
     this.#rawState(added, L);

@@ -134,7 +134,10 @@ test("a native call and an orphan block of the SAME call run once", async (t) =>
 
   assert.equal(callEnds(chunks).length, 1);
   assert.deepEqual(names(chunks), ["glob"]);
-  assert.match(adapter.server.lastCall.detail, /重复调用已抑制 ×1/);
+  // The cutover ends the turn at `model_end`, so the echoing text block that
+  // used to arrive afterwards is never rendered — there is nothing left to
+  // de-duplicate, and the doctor reports the cutover instead.
+  assert.match(adapter.server.lastCall.detail, /漂移截断/);
 });
 
 test("a native call and a text-block call in one message BOTH run", async (t) => {

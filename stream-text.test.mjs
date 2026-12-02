@@ -13,6 +13,7 @@ import {
   TextChannel,
   TOOL_CALL_CLOSE,
   TOOL_CALL_OPEN,
+  TOOL_CALL_OPEN_NEAR_MISS,
   callStreamState,
   extractCompletedCalls,
   extractStreamingCalls,
@@ -84,6 +85,51 @@ test("a marker split across frames never leaks into the text channel", () => {
   assert.equal(gate.mode, "tool");
   const { body } = gate.payload();
   assert.deepEqual(JSON.parse(body), [{ name: "bash", arguments: { command: "uuidgen" } }]);
+});
+
+test("a near-miss open marker (missing the final '>') still pairs", () => {
+  // Live traffic, 2026-12-01: the model emitted `<<<catpaw_tool_call>>`
+  // (21 chars) — measured 11 times in ~145 marker-bearing assistant texts over
+  // six hours, and none of them carried a structured tool_use alongside, so a
+  // failed pairing both printed the fragment and lost the call.
+  const call =
+    `${TOOL_CALL_OPEN_NEAR_MISS}[{"name":"bash","arguments":{"command":"uuidgen"}}]${TOOL_CALL_CLOSE}`;
+  const frames = ["执行：\n", ...call.match(/.{1,4}/gs)];
+  const { gate, shown, flushed } = run(frames);
+  assert.equal(shown + flushed, "执行：\n");
+  assert.equal(gate.mode, "tool");
+  const { body } = gate.payload();
+  assert.deepEqual(JSON.parse(body), [{ name: "bash", arguments: { command: "uuidgen" } }]);
+});
+
+test("a fenced longcat_tool_call block is swallowed like the tag form", () => {
+  // Measured 2026-12-03: models write the native call as a markdown fence
+  // (three backticks + longcat_tool_call), not the tag form — and the fence
+  // used to leak into prose wholesale.
+  const fence = String.fromCharCode(96).repeat(3);
+  const call =
+    `${fence}longcat_tool_call\n<invoke name="dsh_pwsh">\n` +
+    `<parameter name="command">Get-Location</parameter>\n</invoke>\n${fence}`;
+  const frames = ["执行：\n", ...call.match(/.{1,4}/gs), "完成。"];
+  const { gate, shown } = run(frames);
+  assert.equal(shown, "执行：\n", "only the prose around the call survives");
+  assert.equal(gate.mode, "tool");
+});
+
+test("the exact marker still wins when both forms match at the same offset", () => {
+  const call = `${TOOL_CALL_OPEN}[{"name":"bash","arguments":{"command":"id"}}]${TOOL_CALL_CLOSE}`;
+  const { gate } = run([call]);
+  assert.equal(gate.marker.open, TOOL_CALL_OPEN, "the longer open owns the offset");
+  assert.ok(gate.payload().body.startsWith('[{"name"'));
+});
+
+test("a near-miss open that never closes returns its span as prose", () => {
+  const gate = new MarkerGate(new TextChannel());
+  let out = gate.push("前文。");
+  out += gate.push(TOOL_CALL_OPEN_NEAR_MISS + "x".repeat(RAW_CALL_CAP + 10));
+  assert.equal(gate.mode, "text", "past the cap the gate is back in text mode");
+  assert.ok(out.includes("前文。"));
+  assert.ok(out.includes("x"), "the held span is handed back rather than dropped");
 });
 
 test("text after the closing marker is reported instead of dropped", () => {

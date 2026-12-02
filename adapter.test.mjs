@@ -199,15 +199,73 @@ test("a completed text turn is not retried as an empty response", async (t) => {
   assert.match(adapter.server.lastCall.detail, /5 字/);
 });
 
-test("a completed reasoning-only turn is not an empty response", async (t) => {
+test("a reasoning-only turn is retried by the host as an empty response", async (t) => {
+  // Measured on a real session (2026-12-01): the backend sometimes ends a
+  // generation early and leaves thinking with no text and no tool calls —
+  // 4 times in 110 steps, and every one of them closed the turn as
+  // `completed`, so the task appeared to stop halfway. Reasoning alone cannot
+  // advance the task, so the round is reported as EMPTY_RESPONSE (retryable in
+  // the host's default policy) instead of a clean stop.
   const adapter = mountStream(t, [
     { type: "model_chunk", data: { reasoningContent: "思考完成。" } },
     { type: "turn_end", data: { turn: 1 } },
     { type: "agent_end", data: { reason: "completed" } },
   ]);
   const chunks = await run(adapter, { reasoningEffort: "high" });
-  assert.deepEqual(finishOf(chunks).reason, { kind: "stop" });
-  assert.match(adapter.server.lastCall.detail, /思考链 5 字/);
+  assert.equal(finishOf(chunks).reason.failure.code, "EMPTY_RESPONSE");
+  assert.equal(adapter.server.lastCall.outcome, "error");
+});
+
+test("the model's half-written open marker still yields the call, not prose", async (t) => {
+  // Live traffic, 2026-12-01: `<<<catpaw_tool_call>>` — one `>` short. It used
+  // to print as body text (the "半括号" the user sees) and, with no structured
+  // tool_use alongside, dropped the call entirely. The gate now pairs the
+  // near-miss form; this pins both halves of that contract.
+  const malformed =
+    '执行：\n<<<catpaw_tool_call>>\n[{"name":"dsh_pwsh","arguments":{"command":"Get-Location"}}]<<<end_catpaw_tool_call>>>\n好了。';
+  const adapter = mountStream(t, [
+    { type: "model_chunk", data: { content: malformed } },
+    { type: "turn_end", data: { turn: 1 } },
+    { type: "agent_end", data: { reason: "completed" } },
+  ]);
+  const chunks = await run(adapter);
+  const shown = chunks.filter((c) => c.type === "text-delta").map((c) => c.text).join("");
+  assert.ok(!/<<<|>>>|catpaw_tool_call/.test(shown), `no marker residue in the visible text: ${shown}`);
+  const ends = chunks.filter((c) => c.type === "block-end" && c.block?.type === "tool-call");
+  assert.equal(ends.length, 1, "the call inside the malformed block is executed");
+  assert.deepEqual(JSON.parse(ends[0].block.arguments), { command: "Get-Location" });
+});
+
+test("a cut-over round that delivered nothing is retried, not silently ended", async (t) => {
+  // Exact shape of session-b524cf69 step 24: the backend answered with thinking
+  // only, and the marker text resurfaced as a bogus tool name
+  // (`catpaw_tool_call>>>`) that the CLI validated and failed. The late cutover
+  // stopped that churn, but it must not turn into a clean stop — the host then
+  // closes the turn as `completed` and the task vanishes without a word.
+  const adapter = mountStream(t, [
+    { type: "model_chunk", data: { reasoningContent: "Edits applied. Now syntax-check…" } },
+    { type: "tool_validation_error", data: { toolName: "catpaw_tool_call>>>" } },
+    { type: "agent_end", data: { reason: "completed" } },
+  ]);
+  const chunks = await run(adapter);
+  assert.equal(finishOf(chunks).reason.failure.code, "EMPTY_RESPONSE");
+  assert.equal(adapter.server.lastCall.outcome, "error");
+});
+
+test("an unfinished backend response is retried, not silently ended", async (t) => {
+  // The CLI marks the terminal chunk with `finished:false` when the backend
+  // ends a generation early; the round then has thinking but nothing usable.
+  // It must stay retryable (EMPTY_RESPONSE), not be downgraded to
+  // STREAM_CLOSED by the partial-output ledger, and the doctor must say so.
+  const adapter = mountStream(t, [
+    { type: "model_chunk", data: { reasoningContent: "想了一半。", finished: false } },
+    { type: "turn_end", data: { turn: 1 } },
+    { type: "agent_end", data: { reason: "completed" } },
+  ]);
+  const chunks = await run(adapter);
+  assert.equal(finishOf(chunks).reason.failure.code, "EMPTY_RESPONSE");
+  assert.equal(adapter.server.lastCall.outcome, "error");
+  assert.match(adapter.server.lastCall.detail, /后端未收尾/);
 });
 
 test("completed turns keep separate blocks and run-wide output counts", async (t) => {

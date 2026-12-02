@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 把妙手（CatPaw）桌面端的模型桥接进 DeepSeek Harness 的插件。仓库根就是插件包本身（`package.json` 声明 `dsh.bundle`），没有构建步骤，改完直接用。
 
 ```
-package.json            插件清单（`dsh.bundle` 声明、version 1.18.0）
+package.json            插件清单（`dsh.bundle` 声明、version 1.19.0）
 CHANGELOG.md           版本变更记录（历史批次条数口径以这里为准）
 VERIFY.md              四层验证清单（单元 → 打包 → 安装 → GUI）
 LICENSE                许可证
@@ -24,6 +24,8 @@ lib/models.mjs          11 模型静态表 + 别名定位 canonical 行 + 推理
 lib/catalog.mjs         线上模型表缓存（10 分钟 TTL）：内存与落盘镜像均按归一化绝对 authPath + 归一化 baseURL 分桶，落盘文件名含 SHA-256 profile 身份哈希并校验载荷身份，写入用唯一临时文件原子替换
 lib/config.mjs          配置读取（数值预算只接受正安全整数）、CLI 解析（魔数分平台）、凭据、23 名原生工具种子表
 lib/register-tools.mjs  四个 agent 工具：catpaw_login / catpaw_doctor / catpaw_config / catpaw_auth_status；检查并传播宿主取消信号
+client.js               浏览器侧两个 surface：① 插件页行级配置（plugins.row.config，键 dsh-catpaw#dsh-catpaw，经 whileServed(['dsh-catpaw']) 注册）——暂存表单 + 已覆盖/恢复默认 + 字段级校验 + 保存栏，写入走 ctx.configForms.get('dsh-catpaw').mutate(ops, revision)；② 设置页只读状态面板（settings.section「CatPaw（妙手）· 状态」，指标卡 + 诊断 + 刷新），数据来自 /api/dsh-catpaw/status。locale 字典 settings.catpaw（zh/en）
+lib/panel-api.mjs       设置面板 host 侧只读状态桥：GET /api/dsh-catpaw/status（前缀路由挂在 ctx.inject(["webServer","connection"]) 上，缺失静默降级）；快照不含 token。配置写入不在此（统一走 configForms；applyPanelPatch 仅供 catpaw_config 工具写回）
 lib/app-discovery.mjs    妙手 App 本地 agent server 只读发现（1.16.0 新增）：win32 单次 PowerShell 按 catpaw-cli 进程定位监听端口 ∪ 6983..6990 静态兜底、GET / 响应体横幅识别（忽略状态码）、excludePids 排除桥自拉 CLI、server.info 富化（失败不降级命中）、全函数永不抛错；doctor「妙手 App 本地服务」行消费。尚未消费宿主 signal，底层探针只受自身超时控制；doctor 可停止等待，但发现任务仍按自身超时继续
 lib/tool-protocol.mjs   工具名归一（dsh_ 前缀剥离 + TOOL_NAME_ALIASES 惯用名表 + Levenshtein ≤ 2 模糊，两道都以目标名在本轮工具表里存在为前提）与四个解析器 parseToolCalls（标记块与裸 JSON 共用）/ parseLongcatCalls / parseDsmlCalls / parseBracketCalls，callSig 去重调用签名；经 index.js 再导出。1.13.0 起新增 makeNameResolver 轮内解析上下文（预计算可用表/归一表 + 结果 memo + emptyInert 空名惰性短路）
 stream-text.mjs         增量/快照归一 + 标记块切分 + 裸 JSON 调用候选（可单测）。1.10.0 起门控层重构：TextChannel 分块存储（#flat 128 字尾窗，惰性合并）、KMP 前缀轨取代逐帧 indexOf×4、frontier 扫描游标、RawVerdictState 逐字增量判定机（取代每帧重扫 32KB 的参考 verdict，与参考逐前缀差分钉死）、extractStreamingCalls 让标记块里的调用卡在**名字值闭合帧**开卡、参数随写随出（卡片开卡点从 ~120 字符提前到 ~41 字符）；帧成本从 ~37µs 降到 p50 0.5–0.7µs（100× 余量对 1ms 目标）。1.13.0 起快照流快路径（#lastFrame + indexOf(lastFrame)===0 零分配判定 + #flat rebind）、有界深度工具块（body refold 每 512 帧 + close KMP 自动机）、K1 advance-on-added + K3–K6 微优化：W1 p50 0.3µs、W4 128K 4.7µs 亚线性封顶、W5 11.2µs（bench-gate dev-only 不进包）
@@ -38,6 +40,8 @@ tool-protocol.test.mjs  工具名解析器 makeNameResolver（轮内解析上下
 defaults.test.mjs       文档里那张配置表的默认值守卫（改了默认值它会红）
 native-toolcall.test.mjs  结构化 model_chunk.toolCalls 随写随出、无名帧缓冲与晚到名字补全（不 spawn CLI 的模块级用例）
 server-warmup.test.mjs    服务保活 sweep、进程替换守卫、原生工具发现/失败关闭/legacy 行为与健康 RPC 取消传播；不 spawn CLI
+client.test.mjs         浏览器侧用例（vm 装载 + 自写递归迷你 React 渲染器 + mock locale/configForms/fetch；覆盖注册契约、暂存保存/校验/恢复默认/白名单语义、状态面板）
+panel-api.test.mjs      只读状态桥用例（快照脱敏、路由与门禁、applyPanelPatch；纯模块）
 image.test.mjs          图片转发链路用例（vision 路由 image_url 编码、offloaded/读取失败降级、2000 视觉 token 计价、网关 1MiB 体上限的每轮预算与丢弃降级；不 spawn）
 duplicate-and-noise.test.mjs   钉同响应双通道重复投递 / 名称槽污染的抑制
 orphan-marker.test.mjs         钉孤儿闭合标记回收
@@ -131,7 +135,7 @@ Windows（安装于 `%LOCALAPPDATA%\CatPaw\`，就地升级（`tools\catpaw_inno
 
 `POST /api/agent/maas/model-types`，body `{tenant:"CatDesk", scene:"CATX_APP", env:"EXTERNAL"}`，带 `Access-Token` / `x-passport-token`。返回 11 个模型（2026-11 线上实况；旧版有 12 个，LongCat-2.0 / `77` 已下线），每项含 `modelTypeId`、`modelTypeName`、`parameterDefinitions`。模型表的 `params` 字段就是从 `parameterDefinitions` 的 `id` 抄下来的；`rate` / `marketing` 抄自同接口的 `extendedInfo`（`rateMultiplier` 是**字符串**，如 `"0.59"`，`"0.00"` 即限时免费；`marketingCopy` 常为 `""`，归一成 `null`），改表时以该接口为准。静态表现在是 11 行（1.7.2 按 beta.57 口径刷新：删 77、GLM-5.3 全系上下文上限 800K、免费档只剩 LongCat-2.5），线上 `modelTypeName` 是小写（`glm-5.3`），静态表沿用妙手 UI 的显示名（大写）——`mergedModel` 不覆盖 `name`，两边口径别改。
 
-**rc.5 请求边界**：`findModelEntry` 先精确匹配 ID，再查配置行的 `aliases`；别名命中后 `mergedModel` 合并 canonical 行的线上/落盘元数据，`stream()` 发 canonical ID，未知 ID 保持原值。`resolveModel` 不广告 `defaultMaxTokens`（rc.5 宿主会把合法值自动注入请求的 `maxTokens`）；显式 `maxTokens`、`temperature`、`stop` 因没有已验证映射而永久拒绝，统一报 `UNSUPPORTED_REQUEST_CONTROLS`，且不发起 `agent.start`。模型行自己的 `maxTokens` 仅是目录字段。
+**rc.5 请求边界**：`findModelEntry` 先精确匹配 ID，再查配置行的 `aliases`；别名命中后 `mergedModel` 合并 canonical 行的线上/落盘元数据，`stream()` 发 canonical ID，未知 ID 保持原值。`resolveModel` 不广告 `defaultMaxTokens`（rc.5 宿主会把合法值自动注入请求的 `maxTokens`）；显式 `maxTokens`、`temperature`、`stop` 因没有已验证映射而**被忽略**（每轮一次 debugLog，`lib/adapter.mjs:436-445`），回合照常发起——早先是拒绝整轮并报 `UNSUPPORTED_REQUEST_CONTROLS`，会让任何设置了 `maxTokens` 的宿主档案拿不到一个 token。模型行自己的 `maxTokens` 仅是目录字段。
 
 **1.6.0 起 `normalizeModelType` 还带出 `paramDefs`（每个参数定义的 `id`/`type`/`values`/`defaultValue`）与 `contextMax`（该模型 `context` 枚举的最大值）。** 推理档位表不再写死三档：`reasoningFor` 优先按 `paramDefs` 生成——`thinking` 布尔出「关闭」+「深度思考」两行，`effort` 枚举按模型自己的取值一行一个（MiniMax-M3.1-Flash 是 `low/medium/high/xhigh/max` 五档，DeepSeek-V4-Pro 只有 `high/max` 两档）。`modelParamsFor` 把选中档位值**原样**发给后端（`effort:"xhigh"` 之类），`off` 时不再附带 `effort`（后端只在思考开启时才用它）；`mergedModel` 用线上 `paramDefs` / `contextMax` 覆盖静态表。没有 `paramDefs` 的自定义行配置仍走旧通用三档。
 

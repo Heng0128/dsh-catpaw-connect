@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CatPawAdapter, FAILURE_CODES, errorFinish, failure, positiveInt, usagePayload } from "./lib/adapter.mjs";
-import { catalogueDiff, canonicalModelId, clampEffortToBudget, DEFAULT_MODELS, EFFORT_BUDGET_TOKENS, findModelEntry, inputModalitiesFor, modelParamsFor, reasoningFor, visibleModels } from "./lib/models.mjs";
+import { catalogueDiff, canonicalModelId, clampEffortToBudget, DEFAULT_MODELS, EFFORT_BUDGET_TOKENS, findModelEntry } from "./lib/models.mjs";
+import { inputModalitiesFor, modelParamsFor, reasoningFor, visibleModels } from "./lib/models.mjs";
 import { mergedModel, withLiveCatalog } from "./lib/catalog.mjs";
 import { normalizeModelType } from "./login.mjs";
 

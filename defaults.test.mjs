@@ -35,7 +35,7 @@ test("the package entry preserves its public exports from the owning modules", a
     ],
     conversation: ["ConversationIndex", "conversationKey", "boundaryHash", "planContinuity", "CONTINUATION_NOTE", "RECOVERY_NOTES"],
   };
-  assert.deepEqual(Object.keys(entry).sort(), ["apply", "inject", "name", ...Object.values(exportsByModule).flat()].sort());
+  assert.deepEqual(Object.keys(entry).sort(), ["apply", "inject", "name", "Config", ...Object.values(exportsByModule).flat()].sort());
   for (const [module, names] of Object.entries(exportsByModule)) {
     const implementation = await import(`./lib/${module}.mjs`);
     for (const name of names) assert.equal(entry[name], implementation[name], name);

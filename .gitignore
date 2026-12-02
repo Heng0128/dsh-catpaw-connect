@@ -15,6 +15,7 @@ pnpm-lock.yaml
 .tmp-probe/
 .tmp-sessions/
 .tmp-asar-probe/
+.probe-tmp/
 # batch audit / probe scratch (dev-only; keep bench scripts in scripts/)
 .tmp-audit/
 # one-shot probe scratch (each run costs a real model call)

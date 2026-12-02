@@ -23,10 +23,10 @@ TARBALL="$(cd "$TMP" && npm pack --silent "$REPO" | tail -1)"
 
 say "inspecting the tarball"
 FILES="$(tar -tzf "$TMP/$TARBALL" | sed 's|^package/||' | sort)"
-for required in package.json index.js stream-text.mjs login.mjs cordis.patch.yml \
+for required in package.json index.js client.js stream-text.mjs login.mjs cordis.patch.yml \
   lib/config.mjs lib/models.mjs lib/catalog.mjs lib/server.mjs lib/tool-protocol.mjs \
   lib/prompt.mjs lib/adapter.mjs lib/adapter/failure.mjs lib/register-tools.mjs \
-  lib/conversation.mjs; do
+  lib/conversation.mjs lib/panel-api.mjs lib/local-fast-path.mjs lib/settings-schema.mjs; do
   echo "$FILES" | grep -qx "$required" || { echo "missing from the tarball: $required" >&2; exit 1; }
   echo "  ok  $required"
 done

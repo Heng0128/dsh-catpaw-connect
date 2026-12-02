@@ -27,11 +27,26 @@ block:  text / reasoning / image / file / tool-call / tool-addition / tool-remov
 
 当前兼容目标为已安装 DSH `0.2.2-rc.5`；以下按本地 rc.5 宿主源码与离线用例静态核对，不代表新增真网络或 GUI 验证。
 
-- 显式 `maxTokens`、`temperature`、`stop` 因没有已验证的 CatPaw 映射而永久拒绝，统一报 `UNSUPPORTED_REQUEST_CONTROLS`，且不发起 `agent.start`。桥不广告 `defaultMaxTokens`；模型行自己的 `maxTokens` 仅是目录字段。
+- 显式 `maxTokens`、`temperature`、`stop` 没有已验证的 CatPaw 映射，桥**忽略**它们（每轮一次 debugLog，`lib/adapter.mjs:436-445`），回合照常发起——早期版本会报 `UNSUPPORTED_REQUEST_CONTROLS` 拒绝整轮，导致设置过 `maxTokens` 的宿主档案拿不到任何输出。桥不广告 `defaultMaxTokens`；模型行自己的 `maxTokens` 仅是目录字段。
 - 模型别名先定位到配置中的 canonical 行，再合并该行的线上/落盘元数据；发往 CLI 使用 canonical ID，未知 ID 保持原值。实际发出的 `TokenUsage` 始终同时含 `inputTokens` 与 `outputTokens`，缺侧补 0。
 - 工具调用按「解析后工具名 + 键排序规范化参数」签名在**宿主可见块发出前**去重。无名结构化参数帧先缓冲，等后续帧或 `model_end` 给出名字；后续同名结构化调用与重复 marker 名称先暂存比较；流尾 DSML、LongCat、bracket、marker 与 orphan 回收进入共同去重。不同签名的调用都保留；结构化、文本与回收路径都按模型响应隔离，`model_end` 只收尾当前块、不提前清空本响应签名，跨响应同名同参仍作为合法调用执行。
 - **隐式响应边界只向前看一个 `model_end`**：`model_end` 后的迟到 `model_chunk` 先缓冲；随后若又来 `model_end`，证明它们属于新响应，先封存旧响应（包括仍持有的 marker）并重置签名，再在新作用域重放；若随后是 `model_start` / `turn_start` / `turn_end` / `agent_end` / 错误 / EOF，则证明是旧响应迟到内容，先在旧作用域重放并去重，再推进边界。无缓冲的重复 `model_end` 仍是旧响应幂等收尾。持有中的 marker 在重置前完成修复、判重或明文报错；跨未完成对象/活跃调用的 marker 边界不拆分 end-pass 跨度，避免收尾遍把同一调用再执行一次。已开始的短原生参数前缀可被唯一兼容的完整 marker 回声折叠；因判重而暂存的原生调用会挡住更晚的未发布调用，保持宿主首次出现顺序。
 - 宿主 `AbortSignal` 传入模型流、登录、四个工具与 `acquire()` 排队/维护等待；doctor 的健康检查与原生工具发现把它传入已接线的 `ping` / `server.info` / `agent.status` / `agent.getAvailableTools` / `server.configure` RPC。原生工具发现内部单飞共享，每个等待者独立取消并保留精确 abort reason；停止、挂死恢复与自拉进程自然退出重置该进程的发现状态。模型流中止会断开 SSE，并在已知 `conversationId` 时补发 `agent.stop`。App 本地服务发现本身尚未消费该 signal，底层 GET / `server.info` 探针只受自身超时控制；doctor 可通过 `untilAborted()` 停止等待，但后台发现任务仍会按自身超时继续。
+
+## 漂移即接管（2026-12-01）
+
+模型偶尔不写标记块而写客户端原生调用语法（LongCat XML / 裸 JSON）；网关把它转成结构化 `tool_calls`，CLI 收到后必然在自己的（已被桥清空的）注册表里查找失败，并把伪造的 `Tool "…" not found.` 写进会话消息、下一 turn 喂回模型——模型据此认定工具坏了并无限重试。二进制里没有任何关闭该循环的开关，也没有消息级读写接口可清理，因此对策是**截断**：
+
+- **触发点 `model_end`**：流式阶段只记录候选调用名；`model_end` 收尾块之后（参数已完整、块已 finalize）取消 SSE 流并显式 `agent.stop`。选它而不是首个结构帧，是因为那时参数还在流——首帧即切会把半截命令/半截文件交给宿主；实测 `model_end` 仍比 CLI 校验早 340–600ms，够 stop 往返。
+- **已捕获的调用照常交宿主**，随后丢弃该 CLI 会话（映射 forget，需 `sameAccountAsPlan`），下一回合以新会话全量渲染——模型只会看到真实结果。
+- **兜底**：`tool_validation_error` 一旦到达立即截断（可能已写入一条伪造记录，但会话随即被丢弃，污染不外溢）。
+- **不误伤**：白名单 `exposedNativeTools` 中的名字、MCP 中转外壳 `CallMcpTool` 都不算漂移；标记块协议永远不触发。
+- **可观测/自愈**：doctor「漂移截断（名字）」；下一回合注入纠正提醒，要求只用 `<<<catpaw_tool_call>>>` 标记块。
+- **两条边界**：① 参数始终不配平的调用不会被修复后执行——该索引改写为一条文本说明（装配器以首个 `block-end` 为最终块，所以半截 tool-call 不会变成可执行调用）；② `model_end` 之后入队的缓冲帧在截断时清空，不在流尾重放。映射在**决定截断时**即删除（`executeCutover` 与干净收尾各一次，幂等），因此中止路径也不会留下指向半程会话的干净标记。
+
+证据：单元测试 `drift-cutover.test.mjs`（含分片参数不被执行、relay 豁免、白名单+连续性、三轮映射丢弃），真机验收 `scripts/probe-drift-cutover-e2e.mjs`（截断帧中无 `tool_validation_error`、次轮无 `conversationId`、第三轮恢复连续性、单步 6–7 秒）。
+
+| `model_chunk` 的 `finished:false` / `model_end.message.finished:false` | 实测 | 后端提前收尾 | 桥记录「后端未收尾」；若该轮**零正文块且零工具调用**，报 `EMPTY_RESPONSE`（可重试）而不是正常结束——否则宿主会当作"模型没话说了"，把回合按 `completed` 关掉，任务看起来就是执行到一半断了。2026-12-01 实测：110 步里 4 次，CLI 日志 `Last response is not finished`。**截断不得豁免该判定**：2026-12-02 又实测到「推理-only + 标记被当成垃圾工具名 → CLI 校验失败 → 兜底截断」这条链，旧代码因 `!driftCutover` 门槛静默收工（`session-b524cf69` 第 24 步）；现规则为只要零正文块且零工具调用就报 `EMPTY_RESPONSE`。**重试必须落在干净上下文**：`dropMapping` 删除映射（而非写脏标记让下一轮 `continue` 回旧会话），否则实测同一步三次重试都复制同一残局 |
 
 ## 事件目录与桥处置
 
@@ -44,7 +59,7 @@ block:  text / reasoning / image / file / tool-call / tool-addition / tool-remov
 | `model_start` | 目录 | `{turn}` | 计数「N 次模型调用」→ doctor |
 | `turn_start` / `turn_end` | 目录/实测 | `{turn}` | 轮边界重置；`turn_start` 计数 → doctor |
 | `user_message` | 目录 | — | 忽略（用户消息回声，DSH 已有） |
-| `tool_validation_*` / `tool_execution_*` | 目录 | 原生工具循环 | 默认排除原生工具时不会来；**来了 = 模型在自己的循环里直接动了机器** → 计数「原生工具 ×N」→ doctor |
+| `tool_validation_*` / `tool_execution_*` | 实测 | 原生工具循环 | **默认排除原生工具后仍会来**：模型只要产出结构化调用，CLI 就会拿它去（已清空的）注册表查找并失败，随后把 `Tool "x" not found. Available tools: .` 写进自己的会话消息喂回下一 turn（2026-12-01 实测 39 条伪造对 15 条真实，单步 5–9 分钟）。桥的对策是「漂移即接管」（见下节）：`model_end` 截断，`tool_validation_error` 作兜底；两类事件仍计数「原生工具 ×N」+「漂移截断」→ doctor |
 | `status_update` / `steer_status` / `queue_update` / `task_*` / `resume_*` / `interaction_interrupt` | 目录 | agent 遥测 | 不渲染，类型记入「未渲染事件」→ doctor（可证明没静默丢过未知事件） |
 | `goal_state_update` / `artifact_update` / `artifact_round_summary` / `round_diff_update` | 目录 | 目标/工件/文件 diff | 同上（渲染需 DSH meta 通道） |
 | `compact_start` / `compact_end` / `compact_failed` | 目录 | `{from?, to?}` | 后端在自己压缩上下文 → 「上下文被压缩」→ doctor |
@@ -201,6 +216,10 @@ DSH 用 `options.tools` 把工具定义交给 provider，但 CLI 没有对应的
 7. **（1.8.1）思考块不带前导空白。** LongCat 后端的思考流以裸换行开头（`"\nI made a mistake…"`，`model_chunk.reasoningContent` 与 `model_end` 权威全文都带）。宿主折叠的思考行按块的**第一行**做摘要（`ReasoningRow` 的 `firstLine`），前导换行让摘要恒空 → 思考结束后留下一条无文字的 24px 空白条（用户要点开才看得见内容，现场就是任务流里「思考完毕/运行命令后出现的空白」）。桥在**新开**的思考块的首段剥掉前导空白（`publish` 层，只对开新块的第一个 piece；段内换行保留；**新开的正文块则原样保留尾部的散文，不剥**）；**通道层（`TextChannel`）保留原文**——settle 的权威全文比对（第 5 条）两边同含前导换行，前缀关系不受影响。纯空白的思考段直接不出块。
 8. **（1.8.1）裸 JSON 调用候选。** 同一现场的另一半：模型反复**忘记标记块**，把调用写成裸 JSON 数组 `[{"name":"dsh_bash","arguments":{…}}]`（思考文本里的 "I keep forgetting the marker block" 序列），旧行为是调用直接丢失、模型重写同一调用。`MarkerGate` 现在在未发布尾部里把「前一字符不是标识符的 `[`」立为候选（`rawCallVerdict`，只审**首元素**：对象且带 `name`/`tool`/`toolName` 键才算调用形；否则/空数组/超 `RAW_CALL_CAP`（32KB）判散文放行）；候选在判定未定或数组未配平时**整段悬置**（不半打印），配平后走 `parseToolCalls`——名称须能解析到**本轮工具表**才发块，否则整段放行回正文；裸 JSON 只有与已发结构化调用**同签名**时才当回声吞掉（`markRawDiscard` / `flush(dropRaw)`）；不同签名仍作为独立调用解析，两路可以并存。悬置发生在 gate 层，通道与 settle（第 5 条）均按原文工作；发出的块遵守第 1–6 条的全部不变式（`adapter.test.mjs` 的 `assertHostOrder` 覆盖）。
 9. **（1.10.0）标记块调用卡随写随出。** 兜底路径不再「等整块配平 + 整段 parse」：`extractStreamingCalls` 逐对象发 open/args/close 事件——**卡片在名字值闭合帧（开卡点 ~41 字符）就开**（不再是整块 ~120 字符），参数原文随写随出（`argumentsDelta` 增量），配平帧按 `JSON.stringify(parsed.arguments)` 归一收尾（与旧 `emitToolCallBlock` 输出逐字节一致，close span 与 `extractCompletedCalls` 逐字节一致）。未配平对象（输出上限截断）在 `model_end`/流尾由 `settleLiveMarkerCalls` 走 `repairTruncatedJsonArgs` 修成可解析参数并注册签名，end pass 不再重发；重复 `model_end` 不重修复、不重开卡。门控层 O(1) 帧成本（W1 纯正文 p50 0.3µs；tool-mode 128K 块 4.7µs 亚线性封顶；快照形态 11.2µs，`scripts/bench-gate.mjs` 钉死）：分块存储 + 128 字尾窗、KMP 前缀轨、frontier 游标、`RawVerdictState` 逐字增量判定（与参考 verdict 逐前缀差分钉死，含「候选 span 超 32KB 当帧释放为散文」的 cap 语义——释放发生在 span 越 cap 的**那一帧**，不是配平帧）。结构化 `toolCalls` 在场时，重复 marker 名称先暂存，规范化比较后只抑制同签名卡，不同参数的同名调用仍按到达顺序保留。无名配平对象（无 name 键）**不开卡**，因为桥不发布没有可执行工具名的卡；由「无法解析」短注 + doctor「标记块解析失败」承载，模型下一轮重写。结构化无名帧走另一条路：先缓冲参数，等后续帧或 `model_end` 给出名字后再发。
+
+10. **（1.18.1）近失配开标记也配对。** 实测（2026-12-01，`session-737b0b9a`）：模型偶尔把开标记最后一个 `>` 写丢，写成 `<<<catpaw_tool_call>>`（21 字符）。近 6 小时的转录里，145 个含标记的助手正文块中 **11 个是这种半截形式、3 个是孤儿闭标记**，且这些样本**没有伴随结构化 `tool_use`**——配不上对就双重失败：残片当正文印给用户（即用户报告的「半括号/非正文内容流入正文」），同时调用整体丢失。修法：`MarkerGate` 把该近失配形式登记为同一 close 的第二种 open，选择时**同偏移取更长的 open**（完整标记永远优先）；若近失配先被识别、而紧接着到达的正文首字符是 `>`，把它并回标记（升级成完整形式，不打印那个 `>`）；近失配始终等不到 close 且 body 超过 `RAW_CALL_CAP` 时整段退回正文（既不无限悬置、也不静默丢弃）。
+
+11. **（1.18.2）残片不回灌。** 模型偶发写出配不上对的标记残片（`<<<catpaw_tool_call>>`、孤儿闭标记、裸 `catpaw_tool_call>>>`）。这类残片一旦进入 CLI 自存的历史，后端会在后续每轮把它当"示范"回灌，模型模仿 → 失败 → 重试 → 再模仿（实测会把偶发变成常发）。桥的处理：发射侧按块统计**未配对**残片（完整配对块是正常调用形态），命中即**隔离该 CLI 会话**（丢弃映射，下轮新开会话）；同时渲染历史时对助手正文/推理做 `scrubProtocolResidue` 兜底（工具结果不 scrub——文件内容可能合法包含该字符串）。doctor 行「协议残片 ×N（会话已隔离）」，下一轮注入纠正提醒。
 
 旧设计（1.7.4 及以前）是「至多一个开块」：新块必须等旧块闭合。它把第 2、3 条做反了——晚到的正文尾巴会关掉还开着的调用块（end 带着截断参数先出门、权威尾巴再也进不去，只好开第二张卡片），再在调用卡后面新开文本块；思考尾巴同理。1.7.5 起这批错序全部按上面的不变式纠正，`native-toolcall.test.mjs` 的 4 条回归用例钉住（文本尾回原块 / 无 model_start 的按响应 settle / 部分参数调用不被正文冻住 / 思考尾不回落到正文后）。
 

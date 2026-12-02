@@ -24,10 +24,12 @@
  * signed-in account's CatPaw quota.
  */
 import { readSettings } from "./lib/config.mjs";
+import { Config as SettingsConfig, hasSettingsSchema } from "./lib/settings-schema.mjs";
 import { LIVE_CATALOG_TTL_MS, liveCatalog, refreshLiveCatalog } from "./lib/catalog.mjs";
 import { CatPawServer } from "./lib/server.mjs";
 import { CatPawAdapter } from "./lib/adapter.mjs";
 import { registerCatPawTools } from "./lib/register-tools.mjs";
+import { createPanelHandler } from "./lib/panel-api.mjs";
 
 export { readSettings } from "./lib/config.mjs";
 export { reasoningFor, modelParamsFor, isModelFree, rateLabel, modelLabel, modelBadge, freeFirst, visibleModels, catalogueDiff } from "./lib/models.mjs";
@@ -54,6 +56,13 @@ const PROVIDER = "catpaw";
 export const name = "dsh-catpaw";
 export const inject = ["llm", "tools"];
 
+// The settings page projects this schema into a form keyed by the Loader entry
+// id (`dsh-catpaw`). It is `undefined` when the host's schemastery cannot be
+// resolved from here (bare local runs); the loader then simply shows no panel,
+// and the rest of the plugin is unaffected.
+export { SettingsConfig as Config };
+if (hasSettingsSchema) apply.Config = SettingsConfig;
+
 export function apply(ctx, config) {
   const getSettings = () => readSettings(config);
   getSettings();
@@ -79,5 +88,42 @@ export function apply(ctx, config) {
   // live directory once per TTL so the free/paid split tracks upstream pricing.
   if (Date.now() - liveCatalog.at >= LIVE_CATALOG_TTL_MS && !liveCatalog.refreshing) {
     refreshLiveCatalog(getSettings);
+  }
+
+  // ---- 设置面板的状态桥（只读；配置写入走 ctx.configForms，见 client.js）----
+  // webServer / connection 由宿主组合提供，缺失时静默降级：状态页不显示数据，
+  // 插件其余功能不受影响。
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["webServer", "connection"], (webCtx) => {
+      const webServer = webCtx?.webServer;
+      if (!webServer || typeof webServer.register !== "function") {
+        console.warn("[dsh-catpaw] webServer 不可用，设置面板将无法读取数据");
+        return;
+      }
+      const connection = webCtx?.connection;
+      const requestRejection =
+        connection && typeof connection.requestRejection === "function"
+          ? (request) => connection.requestRejection(request)
+          : null;
+
+      webCtx.effect(() => {
+        const dispose = webServer.register({
+          kind: "prefix",
+          path: "/api/dsh-catpaw",
+          handler: createPanelHandler({
+            getSettings,
+            server,
+            requestRejection,
+          }),
+        });
+        return () => {
+          try {
+            dispose();
+          } catch {
+            // intentional: 路由注销失败不影响 fiber 卸载。
+          }
+        };
+      }, "dsh-catpaw: settings bridge");
+    });
   }
 }

@@ -37,8 +37,14 @@ node scripts/test-suite.mjs --test-reporter=tap | node scripts/check-tap.mjs
 | `orphan-marker.test.mjs` | 孤儿闭合标记可执行、无名对象块不静默丢弃、原生调用与孤儿/结构化重复只执行一次 |
 | `retry-budget.test.mjs` | 第⑤⑥步：后端重试的可见性与有限性（`emitStatus` 后正文出现「已自动重启（第 N/M 次）」、预算耗尽中止的文案与 `kind=backendRetryExhausted` 不得复用「安全上限」/旧「预算耗尽」、中止前正文保留、`failure.budget` 随判定下传且两层预算不相乘）、`timeout.*` / `retry.*` / `thinking.*` 分组键优先于扁平镜像键、`timeoutMs` / `idleTimeoutMs` 仍可解析且逐键告警一次、看门狗按时长取自新键而非硬编码 |
 | `tools.test.mjs` | 四个工具的预取消信号、登录/授权探测取消、doctor 取消、配置编辑器可取消、活动 profile 的线上目录计数 |
+| `client.test.mjs` | 浏览器侧 vm 用例（自写迷你 React 渲染器 + mock locale/configForms/fetch）：插件页注册契约、首屏分组与覆盖 chip、暂存→保存 ops+revision、字段级校验拦截、恢复默认 unset、白名单归一与工具条计数、设置页只读面板与失败重试 |
+| `panel-api.test.mjs` | Host 侧只读状态桥：快照脱敏边界、合并、路由与门禁、`applyPanelPatch` 供 catpaw_config 写回 |
+| `local-fast-path.test.mjs` | 本地确定性快速通道：真实 DSH 工具形状下的保守解析、参数键按目标 schema 动态推导、只读白名单门控、stream 级契约 |
+| `drift-cutover.test.mjs` | 漂移即接管：结构化调用必失败时于 `model_end` 截断回合、把完整调用交给宿主、丢弃被污染的 CLI 会话 |
+| `settings-cache.test.mjs` | `readSettings` 按 config 对象记忆化：命中与失效语义 |
+| `settings-schema.test.mjs` | Config schema：宿主 schemastery 缺席时降级为 `undefined` 且不崩、入口导出契约 |
 
-**通过标准**：退出码 0、TAP plan 与 `# tests` 相等、`# fail 0`、`# pass + # skipped == # tests`、总数不少于 715、skip 不超过 1。`scripts/test-suite.mjs` 固定列出 22 个测试文件，避免本地 `.out` 快照或新增但漏进 CI 的套件影响口径。需要 spawn 的用例先做管道-stdio 探测；Windows 上 POSIX-only 执行位用例按平台跳过，受限沙箱可能跳过 spawn 用例，此时 skip 上限会如实失败而不是静默放行。
+**通过标准**：退出码 0、TAP plan 与 `# tests` 相等、`# fail 0`、`# pass + # skipped == # tests`、总数不少于 763、skip 不超过 1。`scripts/test-suite.mjs` 固定列出 28 个测试文件，避免本地 `.out` 快照或新增但漏进 CI 的套件影响口径。需要 spawn 的用例先做管道-stdio 探测；Windows 上 POSIX-only 执行位用例按平台跳过，受限沙箱可能跳过 spawn 用例，此时 skip 上限会如实失败而不是静默放行。
 
 已知持久化边界：模型目录已按归一化绝对 `authPath` + 归一化 `baseURL` 隔离到内存桶与 SHA-256 profile 文件，并校验文件内身份；会话索引的合并与原子替换都在 `conversations.json.lock` 目录锁内完成（2 秒超时则跳过本次写入）。
 
